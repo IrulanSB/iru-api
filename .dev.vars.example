@@ -1,0 +1,5 @@
+# Optional local-only secrets for `npx wrangler dev`.
+# Copy this file to `.dev.vars` (gitignored) and paste a fine-grained read-only
+# GitHub token if you want to avoid the 60 requests/hour unauthenticated limit.
+# Never commit `.dev.vars`.
+GITHUB_TOKEN=

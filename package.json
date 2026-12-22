@@ -1,0 +1,19 @@
+{
+  "name": "iru-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared zero-cost backend hub for IrulanSB static sites: Siralim Atlas votes/pending, site summary + anonymous visit counter, and allowlisted GitHub releases/issues feeds. Cloudflare Worker + KV + hourly Cron Trigger.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8",
+    "wrangler": "^4.177.0"
+  }
+}

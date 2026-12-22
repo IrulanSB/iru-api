@@ -1,0 +1,43 @@
+# iru-api — shared zero-cost backend hub (Cloudflare Worker + KV + Cron)
+#
+# Deploy from this repository root:
+#   npx wrangler login
+#   npx wrangler kv namespace create IRU_KV   # paste the printed id below
+#   npx wrangler secret put GITHUB_TOKEN      # optional but strongly recommended
+#   npx wrangler deploy
+#
+# No routes/custom domains are configured: the Worker is served on the free
+# https://<subdomain>.workers.dev URL. No GitHub Actions/CI are used.
+
+name = "iru-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Consolidated cache namespace (one JSON document per cache namespace, long TTL).
+# Create with: npx wrangler kv namespace create IRU_KV
+[[kv_namespaces]]
+binding = "IRU_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+# preview_id = "REPLACE_WITH_YOUR_PREVIEW_KV_NAMESPACE_ID" # optional: npx wrangler dev --remote
+
+[vars]
+GITHUB_OWNER = "IrulanSB"
+ATLAS_REPO = "siralim-atlas"
+FE_REPO = "FE-Field-Guide"
+# Repo names (or owner/repo) allowed on /v1/repos/:repo/*. Defaults cover all current sites.
+ALLOWED_REPOS = "siralim-atlas,FE-Field-Guide,IrulanSB.github.io,iru-api"
+# Fresh cache TTL in seconds (1 hour). Consolidated KV docs are retained for 30 days for stale fallback.
+CACHE_TTL_SECONDS = "3600"
+# CORS origin: "*" allows any static Pages origin. Tighten to a comma-separated allowlist if desired.
+ALLOWED_ORIGIN = "*"
+ATLAS_SITE_URL = "https://irulansb.github.io/siralim-atlas/"
+FE_SITE_URL = "https://irulansb.github.io/FE-Field-Guide/"
+
+# Hourly warm-up at :17 UTC. Writes are bounded (~7-9 KV puts per run, under ~220/day).
+[triggers]
+crons = ["17 * * * *"]
+
+# Optional secret (never put this in [vars] or commit it):
+#   npx wrangler secret put GITHUB_TOKEN
+# A fine-grained read-only GitHub token raises the GitHub API limit from 60 to
+# 5,000 requests/hour. For local development put GITHUB_TOKEN=... in .dev.vars.
