@@ -40,7 +40,7 @@ Admin endpoints (`Authorization: Bearer <ADMIN_TOKEN>` or `X-Admin-Token`, const
 - `PATCH /v1/admin/submissions/{id}` (`status`, `title`, `reviewer_note`, `reviewer`, `slug`, `evidence`, `revision_number`, `revision_history`, `supersedes`, `held`, `filter_reason_codes`, `clear_filter_reasons`)
   - `status=approved` **publishes live immediately** in D1 (no local commit, git push or deploy): auto-generates a unique kebab-case `slug` from the title (or reuses the superseded approved slug for revisions), sets `held=0`, `reviewed_at`, `approved_at`, and invalidates the pending + approved KV caches (D1 cache version bump + best-effort KV delete). An explicit `slug` already used by another submission returns `409 slug_taken`.
   - `status=declined` or `needs_changes` requires a non-empty `reviewer_note` (new or already stored); clears `held` and `approved_at` so the row disappears from public pending/approved feeds.
-  - `title` is an optional single-line tweak (3-70 chars, no control characters).
+  - `title` is an optional single-line tweak (1-70 chars, no control characters).
 - `DELETE /v1/admin/submissions/{id}`
 - `POST /v1/admin/submissions/{id}/merge` (`{ targetId }` to merge the path submission into the target, or `{ sourceId }` to merge that duplicate into the path submission)
 - `POST /v1/admin/rebuild-cache` (forces pending + approved KV cache writes)
