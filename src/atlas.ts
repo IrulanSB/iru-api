@@ -1681,7 +1681,7 @@ async function loadDetailItemsByStatus(
   statuses: readonly SubmissionStatus[],
   nowIso: string,
   orderBy: string,
-  dedupeSlugs = false,
+  options: { includeBuild?: boolean; dedupeSlugs?: boolean } = {},
 ): Promise<Record<string, unknown>[]> {
   if (statuses.length === 0) return [];
   const placeholders = statuses.map(() => '?').join(',');
@@ -1691,13 +1691,13 @@ async function loadDetailItemsByStatus(
      ORDER BY ${orderBy} LIMIT 100`,
     ...statuses,
   );
-  const finalRows = dedupeSlugs ? dedupeApprovedRows(rows) : rows;
+  const finalRows = options.dedupeSlugs ? dedupeApprovedRows(rows) : rows;
   const voteEntries = await makeVoteEntriesForRows(ctx.db, finalRows, nowIso);
   return finalRows.map((row) =>
     publicDetailFromRow(
       row,
       voteEntries.get(row.id) ?? buildVoteSummaryEntry(row.id, undefined, nowIso),
-      { includeBuild: true },
+      { includeBuild: options.includeBuild !== false },
     ),
   );
 }
@@ -1708,7 +1708,7 @@ async function loadApprovedItems(ctx: AtlasContext, nowIso: string): Promise<Rec
     ['approved'],
     nowIso,
     'COALESCE(approved_at, updated_at) DESC, id DESC',
-    true,
+    { includeBuild: true, dedupeSlugs: true },
   );
 }
 
@@ -1827,13 +1827,15 @@ export async function handleAtlasApprovedFeed(
     );
   }
 
-  // Declined / needs_changes: public detail rows (no admin-only fields), queried live from D1.
+  // Declined / needs_changes: public rows (no admin-only fields, preview instead of full build),
+  // queried live from D1 so they are never mixed with the pending/in-review feed.
   const statuses: SubmissionStatus[] = requested === 'declined' ? ['declined'] : ['needs_changes'];
   const items = await loadDetailItemsByStatus(
     ctx,
     statuses,
     generatedAt,
     'COALESCE(reviewed_at, updated_at, created_at) DESC, id DESC',
+    { includeBuild: false },
   );
   return jsonResponse(
     {

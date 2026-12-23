@@ -923,6 +923,8 @@ describe('admin API', () => {
     expect(declinedFeed.submissions.map((s: any) => s.id)).toEqual([idB]);
     expect(declinedFeed.submissions[0].reviewerNote).toBe('Not legal yet');
     expect(declinedFeed.submissions[0]).not.toHaveProperty('filterReasonCodes');
+    expect(declinedFeed.submissions[0]).not.toHaveProperty('build');
+    expect(declinedFeed.submissions[0].preview.party).toHaveLength(6);
     const needsChangesFeed: any = await (await handleRequest(req('/v1/atlas/submissions?status=needs_changes'), env)).json();
     expect(needsChangesFeed.status).toBe('needs_changes');
     expect(needsChangesFeed.submissions).toHaveLength(0);
