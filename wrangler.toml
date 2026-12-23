@@ -37,8 +37,9 @@ FE_REPO = "FE-Field-Guide"
 ALLOWED_REPOS = "siralim-atlas,FE-Field-Guide,IrulanSB.github.io,iru-api"
 # Fresh cache TTL in seconds (1 hour). Consolidated KV docs are retained for 30 days for stale fallback.
 CACHE_TTL_SECONDS = "3600"
-# CORS origin: "*" allows any static Pages origin. Tighten to a comma-separated allowlist if desired.
-ALLOWED_ORIGIN = "*"
+# CORS origin allowlist: the live Atlas Pages origin plus local dev/preview origins.
+# Admin routes (Authorization/Content-Type/PATCH/DELETE + OPTIONS preflight) are covered.
+ALLOWED_ORIGIN = "https://irulansb.github.io,http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,http://localhost:3000,http://127.0.0.1:3000"
 ATLAS_SITE_URL = "https://irulansb.github.io/siralim-atlas/"
 FE_SITE_URL = "https://irulansb.github.io/FE-Field-Guide/"
 # Public Turnstile site key (safe to expose; set after creating the widget).

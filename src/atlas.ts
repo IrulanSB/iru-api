@@ -43,6 +43,7 @@ export type SubmissionStatus = (typeof SUBMISSION_STATUSES)[number];
 export const ADMIN_QUEUE_FILTERS = [
   'pending',
   'in_review',
+  'review',
   'held',
   'needs_changes',
   'declined',
@@ -50,6 +51,9 @@ export const ADMIN_QUEUE_FILTERS = [
   'all',
 ] as const;
 export type AdminQueueFilter = (typeof ADMIN_QUEUE_FILTERS)[number];
+
+/** Public submission feed statuses accepted by GET /v1/atlas/submissions?status=. */
+export const PUBLIC_FEED_STATUSES = ['approved', 'in_review', 'pending', 'declined', 'needs_changes'] as const;
 
 export const IN_APP_REACTIONS = [
   'heart',
@@ -82,6 +86,7 @@ export const RATE_LIMITS = {
   voteFirstShort: { limit: 10, windowSeconds: 600 },
   voteFirstDay: { limit: 30, windowSeconds: 86400 },
   voteBallotHour: { limit: 60, windowSeconds: 3600 },
+  adminAuthFail: { limit: 20, windowSeconds: 900 },
 } as const;
 
 export interface SubmissionRow {
@@ -377,11 +382,13 @@ export async function verifyTurnstileToken(
 
 export type AdminAuthResult =
   | { ok: true }
-  | { ok: false; status: number; error: string; message: string };
+  | { ok: false; status: number; error: string; message: string; retryAfter?: number };
 
 export async function verifyAdminRequest(
   request: Request,
   env: Env,
+  db?: D1DatabaseLike,
+  nowMs: number = Date.now(),
 ): Promise<AdminAuthResult> {
   const adminToken = nonEmptyString(env.ADMIN_TOKEN);
   if (!adminToken) {
@@ -397,15 +404,41 @@ export async function verifyAdminRequest(
   const bearer = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (bearer) provided = bearer[1].trim();
   if (!provided) provided = (request.headers.get('x-admin-token') ?? '').trim();
-  if (!provided || !(await timingSafeEqualString(provided, adminToken))) {
-    return {
-      ok: false,
-      status: 401,
-      error: 'unauthorized',
-      message: 'Admin authorization is required.',
-    };
+  if (provided && (await timingSafeEqualString(provided, adminToken))) {
+    return { ok: true };
   }
-  return { ok: true };
+  // Failed auth attempts are rate-limited per IP (hashed in D1, never stored raw).
+  // Valid tokens are checked first so a blocked IP can still authenticate normally.
+  if (db) {
+    const limit = await consumeRateLimits(
+      db,
+      adminToken,
+      [
+        {
+          bucket: 'admin-auth-fail',
+          limit: RATE_LIMITS.adminAuthFail.limit,
+          windowSeconds: RATE_LIMITS.adminAuthFail.windowSeconds,
+          subject: getClientIp(request),
+        },
+      ],
+      nowMs,
+    );
+    if (!limit.ok) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'rate_limited',
+        message: 'Too many failed admin authorization attempts. Try again later.',
+        retryAfter: limit.retryAfter,
+      };
+    }
+  }
+  return {
+    ok: false,
+    status: 401,
+    error: 'unauthorized',
+    message: 'Admin authorization is required.',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1157,7 @@ function adminSummaryFromRow(
     strategy: row.strategy,
     tags: parseTags(row),
     meta: rowMeta(row),
+    preview: rowPreview(row),
     reviewerNote: row.reviewer_note,
     reviewer: row.reviewer,
     slug: row.slug,
@@ -1198,7 +1232,15 @@ async function loadSubmissionByIdOrSlug(
 ): Promise<SubmissionRow | null> {
   const byId = await loadSubmissionById(db, idOrSlug);
   if (byId) return byId;
-  return await dbFirst<SubmissionRow>(db, 'SELECT * FROM submissions WHERE slug = ? LIMIT 1', idOrSlug);
+  // Prefer the newest approved row when a revision reuses a slug.
+  return await dbFirst<SubmissionRow>(
+    db,
+    `SELECT * FROM submissions WHERE slug = ?
+     ORDER BY CASE WHEN status = 'approved' THEN 0 ELSE 1 END,
+              COALESCE(approved_at, updated_at, created_at) DESC, id DESC
+     LIMIT 1`,
+    idOrSlug,
+  );
 }
 
 async function loadVoteCountsMap(
@@ -1348,7 +1390,8 @@ export async function bumpCacheVersion(
        VALUES (?, 1, ?, 0)
        ON CONFLICT(key) DO UPDATE SET
          version = cache_meta.version + 1,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         last_kv_write_at = 0`,
       metaKey,
       nowIso,
     );
@@ -1357,12 +1400,34 @@ export async function bumpCacheVersion(
   }
 }
 
+const LIST_CACHE_KV_KEYS: Record<string, string> = {
+  [CACHE_META_PENDING_KEY]: SUBMISSIONS_PENDING_KV_KEY,
+  [CACHE_META_APPROVED_KEY]: SUBMISSIONS_APPROVED_KV_KEY,
+};
+
+/**
+ * Invalidates the D1-backed public list caches after any content mutation:
+ * bumps the D1 cache version (so old KV envelopes are ignored), resets the
+ * throttle timestamp for an immediate fresh write on the next read, and
+ * best-effort deletes the stale KV documents.
+ */
 export async function invalidateListCaches(
   db: D1DatabaseLike,
   keys: readonly string[],
   nowIso: string,
+  kv?: KVNamespaceLike,
 ): Promise<void> {
-  for (const key of keys) await bumpCacheVersion(db, key, nowIso);
+  for (const key of keys) {
+    await bumpCacheVersion(db, key, nowIso);
+    const kvKey = LIST_CACHE_KV_KEYS[key];
+    if (kvKey && kv && typeof kv.delete === 'function') {
+      try {
+        await kv.delete(kvKey);
+      } catch {
+        // Best-effort: the cache version bump already makes the old doc unreadable.
+      }
+    }
+  }
 }
 
 interface CacheMetaRow {
@@ -1596,14 +1661,39 @@ async function loadPendingItems(ctx: AtlasContext, nowIso: string): Promise<Reco
   );
 }
 
-async function loadApprovedItems(ctx: AtlasContext, nowIso: string): Promise<Record<string, unknown>[]> {
+/** Newest approved row wins when a revision reuses a slug. */
+function dedupeApprovedRows(rows: SubmissionRow[]): SubmissionRow[] {
+  const seenSlugs = new Set<string>();
+  const out: SubmissionRow[] = [];
+  for (const row of rows) {
+    const slug = typeof row.slug === 'string' ? row.slug.trim() : '';
+    if (slug) {
+      if (seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+async function loadDetailItemsByStatus(
+  ctx: AtlasContext,
+  statuses: readonly SubmissionStatus[],
+  nowIso: string,
+  orderBy: string,
+  dedupeSlugs = false,
+): Promise<Record<string, unknown>[]> {
+  if (statuses.length === 0) return [];
+  const placeholders = statuses.map(() => '?').join(',');
   const rows = await dbAll<SubmissionRow>(
     ctx.db,
-    `SELECT * FROM submissions WHERE status = 'approved'
-     ORDER BY COALESCE(approved_at, updated_at) DESC, id DESC LIMIT 100`,
+    `SELECT * FROM submissions WHERE status IN (${placeholders})
+     ORDER BY ${orderBy} LIMIT 100`,
+    ...statuses,
   );
-  const voteEntries = await makeVoteEntriesForRows(ctx.db, rows, nowIso);
-  return rows.map((row) =>
+  const finalRows = dedupeSlugs ? dedupeApprovedRows(rows) : rows;
+  const voteEntries = await makeVoteEntriesForRows(ctx.db, finalRows, nowIso);
+  return finalRows.map((row) =>
     publicDetailFromRow(
       row,
       voteEntries.get(row.id) ?? buildVoteSummaryEntry(row.id, undefined, nowIso),
@@ -1612,8 +1702,18 @@ async function loadApprovedItems(ctx: AtlasContext, nowIso: string): Promise<Rec
   );
 }
 
+async function loadApprovedItems(ctx: AtlasContext, nowIso: string): Promise<Record<string, unknown>[]> {
+  return loadDetailItemsByStatus(
+    ctx,
+    ['approved'],
+    nowIso,
+    'COALESCE(approved_at, updated_at) DESC, id DESC',
+    true,
+  );
+}
+
 // ---------------------------------------------------------------------------
-// GET /v1/atlas/pending + approved feed
+// GET /v1/atlas/pending + public status feeds
 // ---------------------------------------------------------------------------
 
 export async function handleAtlasPending(
@@ -1652,41 +1752,101 @@ export async function handleAtlasApprovedFeed(
   statusParamOverride?: string | null,
 ): Promise<Response> {
   const url = new URL(request.url);
-  const status = (statusParamOverride ?? url.searchParams.get('status') ?? 'approved')
+  const rawStatus = (statusParamOverride ?? url.searchParams.get('status') ?? 'approved')
     .trim()
     .toLowerCase()
     .replace(/-/g, '_');
-  if (status && status !== 'approved') {
+  // Friendly aliases stay truthful: published => approved, rejected => declined.
+  const requested =
+    rawStatus === 'published' ? 'approved' : rawStatus === 'rejected' ? 'declined' : rawStatus;
+  if (!requested || !(PUBLIC_FEED_STATUSES as readonly string[]).includes(requested)) {
     return jsonResponse(
       {
         ok: false,
         error: 'invalid_status',
-        message: 'Public submission feeds only expose approved submissions.',
+        message: 'status must be one of: approved, in_review, declined, needs_changes.',
       },
       { status: 400, corsOrigin: ctx.corsOrigin },
     );
   }
   const refresh = ['1', 'true'].includes((url.searchParams.get('refresh') ?? '').trim().toLowerCase());
   const nowMs = Date.now();
-  const result = await readThroughListCache<Record<string, unknown>>(
+  const generatedAt = new Date(nowMs).toISOString();
+
+  // Public "in review" feed = pending + in_review only (never declined, needs_changes or approved).
+  // Uses the same read-through cache and preview-only item shape as GET /v1/atlas/pending.
+  if (requested === 'pending' || requested === 'in_review') {
+    const result = await readThroughListCache<Record<string, unknown>>(
+      ctx,
+      'pending',
+      nowMs,
+      refresh,
+      (nowIso) => loadPendingItems(ctx, nowIso),
+      parsePublicItem,
+    );
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'in_review',
+        generatedAt,
+        cached: result.cached,
+        stale: result.stale,
+        ttlSeconds: ctx.ttlSeconds,
+        repo: ctx.repoFull,
+        capturedAt: result.capturedAt,
+        submissions: result.items,
+        count: result.items.length,
+      },
+      { corsOrigin: ctx.corsOrigin },
+    );
+  }
+
+  if (requested === 'approved') {
+    const result = await readThroughListCache<Record<string, unknown>>(
+      ctx,
+      'approved',
+      nowMs,
+      refresh,
+      (nowIso) => loadApprovedItems(ctx, nowIso),
+      parsePublicItem,
+    );
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'approved',
+        generatedAt,
+        cached: result.cached,
+        stale: result.stale,
+        ttlSeconds: ctx.ttlSeconds,
+        repo: ctx.repoFull,
+        capturedAt: result.capturedAt,
+        submissions: result.items,
+        count: result.items.length,
+      },
+      { corsOrigin: ctx.corsOrigin },
+    );
+  }
+
+  // Declined / needs_changes: public detail rows (no admin-only fields), queried live from D1.
+  const statuses: SubmissionStatus[] = requested === 'declined' ? ['declined'] : ['needs_changes'];
+  const items = await loadDetailItemsByStatus(
     ctx,
-    'approved',
-    nowMs,
-    refresh,
-    (nowIso) => loadApprovedItems(ctx, nowIso),
-    parsePublicItem,
+    statuses,
+    generatedAt,
+    'COALESCE(reviewed_at, updated_at, created_at) DESC, id DESC',
   );
   return jsonResponse(
     {
       ok: true,
-      generatedAt: new Date(nowMs).toISOString(),
-      cached: result.cached,
-      stale: result.stale,
+      status: requested,
+      generatedAt,
+      cached: false,
+      stale: false,
       ttlSeconds: ctx.ttlSeconds,
       repo: ctx.repoFull,
-      capturedAt: result.capturedAt,
-      submissions: result.items,
-      count: result.items.length,
+      capturedAt: generatedAt,
+      submissions: items,
+      count: items.length,
     },
     { corsOrigin: ctx.corsOrigin },
   );
@@ -1881,7 +2041,7 @@ export async function handleAtlasSubmissionCreate(
     throw error;
   }
 
-  await invalidateListCaches(ctx.db, [CACHE_META_PENDING_KEY], nowIso);
+  await invalidateListCaches(ctx.db, [CACHE_META_PENDING_KEY], nowIso, ctx.kv);
   const row = await loadSubmissionById(ctx.db, id);
   if (!row) {
     return jsonResponse(
@@ -2417,7 +2577,7 @@ export async function handleAtlasVote(
     }
   }
   await dbBatch(ctx.db, statements);
-  await invalidateListCaches(ctx.db, [CACHE_META_PENDING_KEY, CACHE_META_APPROVED_KEY], nowIso);
+  await invalidateListCaches(ctx.db, [CACHE_META_PENDING_KEY, CACHE_META_APPROVED_KEY], nowIso, ctx.kv);
 
   const counts = await loadVoteCountsMap(ctx.db, [row.id]);
   const ballot = await loadBallotStateForSubmission(ctx.db, ballotId, row.id);
@@ -2446,10 +2606,18 @@ function adminJsonError(
   message: string,
   corsOrigin: string | null,
   fieldErrors?: Record<string, string>,
+  extraHeaders?: Record<string, string>,
 ): Response {
   return jsonResponse(
     { ok: false, error, message, ...(fieldErrors ? { fieldErrors } : {}) },
-    { status, corsOrigin, extraHeaders: status === 401 ? { 'WWW-Authenticate': 'Bearer' } : undefined },
+    {
+      status,
+      corsOrigin,
+      extraHeaders: {
+        ...(status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {}),
+        ...(extraHeaders ?? {}),
+      },
+    },
   );
 }
 
@@ -2465,6 +2633,7 @@ async function adminQueueCounts(db: D1DatabaseLike): Promise<Record<string, numb
   const counts: Record<string, number> = {
     pending: 0,
     in_review: 0,
+    review: 0,
     approved: 0,
     needs_changes: 0,
     declined: 0,
@@ -2480,6 +2649,7 @@ async function adminQueueCounts(db: D1DatabaseLike): Promise<Record<string, numb
     if (row.status in counts) counts[row.status] = count;
     counts.all += count;
   }
+  counts.review = counts.pending + counts.in_review;
   const heldRow = await dbFirst<{ c: number }>(
     db,
     'SELECT COUNT(*) AS c FROM submissions WHERE held = 1',
@@ -2493,7 +2663,13 @@ async function handleAdminQueue(
   ctx: AtlasContext,
   url: URL,
 ): Promise<Response> {
-  const rawStatus = (url.searchParams.get('status') ?? 'all').trim().toLowerCase().replace(/-/g, '_');
+  const requestedStatus = (url.searchParams.get('status') ?? 'all').trim().toLowerCase().replace(/-/g, '_');
+  const rawStatus =
+    requestedStatus === 'published'
+      ? 'approved'
+      : requestedStatus === 'rejected'
+        ? 'declined'
+        : requestedStatus;
   if (!(ADMIN_QUEUE_FILTERS as readonly string[]).includes(rawStatus)) {
     return adminJsonError(
       400,
@@ -2520,25 +2696,38 @@ async function handleAdminQueue(
     offset = Math.min(100000, Number(offsetRaw.trim()));
   }
 
-  let where = '';
-  if (statusFilter === 'held') where = 'WHERE held = 1';
-  else if (statusFilter !== 'all') where = 'WHERE status = ?';
-
-  const rows =
-    statusFilter === 'all' || statusFilter === 'held'
-      ? await dbAll<SubmissionRow>(
-          ctx.db,
-          `SELECT * FROM submissions ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-          limit,
-          offset,
-        )
-      : await dbAll<SubmissionRow>(
-          ctx.db,
-          `SELECT * FROM submissions ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-          statusFilter,
-          limit,
-          offset,
-        );
+  let rows: SubmissionRow[];
+  if (statusFilter === 'all') {
+    rows = await dbAll<SubmissionRow>(
+      ctx.db,
+      'SELECT * FROM submissions ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+      limit,
+      offset,
+    );
+  } else if (statusFilter === 'held') {
+    rows = await dbAll<SubmissionRow>(
+      ctx.db,
+      'SELECT * FROM submissions WHERE held = 1 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+      limit,
+      offset,
+    );
+  } else if (statusFilter === 'review') {
+    rows = await dbAll<SubmissionRow>(
+      ctx.db,
+      `SELECT * FROM submissions WHERE status IN ('pending', 'in_review')
+       ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      limit,
+      offset,
+    );
+  } else {
+    rows = await dbAll<SubmissionRow>(
+      ctx.db,
+      'SELECT * FROM submissions WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+      statusFilter,
+      limit,
+      offset,
+    );
+  }
   const nowIso = new Date().toISOString();
   const nowMs = Date.now();
   const voteEntries = await makeVoteEntriesForRows(ctx.db, rows, new Date(nowMs).toISOString());
@@ -2585,6 +2774,7 @@ interface ParsedAdminPatch {
 
 const ADMIN_PATCH_KEYS = new Set([
   'status',
+  'title',
   'reviewer_note',
   'reviewerNote',
   'reviewer',
@@ -2621,6 +2811,25 @@ function parseAdminPatch(body: Record<string, unknown>): ParsedAdminPatch {
       fieldErrors.status = `Must be one of: ${SUBMISSION_STATUSES.join(', ')}.`;
     } else {
       updates.status = status;
+    }
+  }
+  if ('title' in body) {
+    const raw = body.title;
+    if (typeof raw !== 'string') {
+      fieldErrors.title = 'Must be a string.';
+    } else {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        fieldErrors.title = 'Is required.';
+      } else if (charLen(trimmed) > SUBMISSION_TEXT_LIMITS.title) {
+        fieldErrors.title = `Must be at most ${SUBMISSION_TEXT_LIMITS.title} characters.`;
+      } else if (/[\r\n]/.test(trimmed)) {
+        fieldErrors.title = 'Must be a single line.';
+      } else if (containsUnsupportedControl(trimmed)) {
+        fieldErrors.title = 'Contains unsupported control characters.';
+      } else {
+        updates.title = trimmed;
+      }
     }
   }
   if ('reviewer_note' in body || 'reviewerNote' in body) {
@@ -2739,6 +2948,52 @@ function parseAdminPatch(body: Record<string, unknown>): ParsedAdminPatch {
   return { updates, fieldErrors };
 }
 
+/** Lowercase ASCII kebab-case slug from public text (mirrors pipeline/approve_submission.py). */
+export function slugifySubmissionText(text: string, maxLen = 64): string {
+  const ascii = (text || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x00-\x7F]/g, '');
+  let slug = ascii
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (slug.length > maxLen) slug = slug.slice(0, maxLen).replace(/-+$/g, '');
+  return slug;
+}
+
+export function generateSubmissionSlug(title: string, extras: Record<string, unknown> = {}): string {
+  const specRaw = typeof extras.specName === 'string' ? extras.specName.trim() : '';
+  const spec = specRaw && specRaw.toLowerCase() !== 'any specialization' ? specRaw : '';
+  const base = slugifySubmissionText(spec ? `${spec} ${title}` : title, 64);
+  return base || slugifySubmissionText(title, 64) || 'shared-build';
+}
+
+async function slugOwnedByOther(
+  db: D1DatabaseLike,
+  slug: string,
+  excludeIds: readonly string[],
+): Promise<boolean> {
+  const owner = await dbFirst<SubmissionRow>(db, 'SELECT * FROM submissions WHERE slug = ? LIMIT 1', slug);
+  if (!owner) return false;
+  return !excludeIds.includes(owner.id);
+}
+
+async function uniqueGeneratedSlug(
+  db: D1DatabaseLike,
+  base: string,
+  excludeIds: readonly string[],
+): Promise<string> {
+  if (!(await slugOwnedByOther(db, base, excludeIds))) return base;
+  for (let n = 2; n < 100; n += 1) {
+    const suffix = `-${n}`;
+    const candidate = `${base.slice(0, 64 - suffix.length).replace(/-+$/g, '')}${suffix}`;
+    if (!(await slugOwnedByOther(db, candidate, excludeIds))) return candidate;
+  }
+  return `${base.slice(0, 56).replace(/-+$/g, '')}-${randomHex(3)}`;
+}
+
 async function handleAdminPatch(
   request: Request,
   ctx: AtlasContext,
@@ -2764,25 +3019,81 @@ async function handleAdminPatch(
   }
   const nowIso = new Date().toISOString();
   const updates: Record<string, unknown> = { ...parsed.updates };
+  const nextStatus: SubmissionStatus =
+    typeof updates.status === 'string' ? (updates.status as SubmissionStatus) : existing.status;
+
+  // Declining / requesting changes requires a reviewer note (new or already stored).
+  if (updates.status === 'declined' || updates.status === 'needs_changes') {
+    const effectiveNote =
+      'reviewer_note' in updates ? updates.reviewer_note : existing.reviewer_note;
+    if (typeof effectiveNote !== 'string' || !effectiveNote.trim()) {
+      return adminJsonError(400, 'invalid_patch', 'Submission patch is invalid.', ctx.corsOrigin, {
+        reviewer_note: 'A reviewer note is required when declining or requesting changes.',
+      });
+    }
+  }
+
+  // Slug resolution + uniqueness: explicit slug conflicts are rejected; generated slugs get -2, -3, ...
+  let explicitSlug: string | null = null;
+  if ('slug' in updates) {
+    if (typeof updates.slug === 'string' && updates.slug) {
+      if (await slugOwnedByOther(ctx.db, updates.slug, [existing.id])) {
+        return adminJsonError(409, 'slug_taken', 'Slug is already in use.', ctx.corsOrigin, {
+          slug: `Slug "${updates.slug}" is already used by another submission.`,
+        });
+      }
+      explicitSlug = updates.slug;
+    } else {
+      updates.slug = null;
+    }
+  }
+  if (nextStatus === 'approved' && !explicitSlug) {
+    const currentSlug = 'slug' in updates ? updates.slug : existing.slug;
+    if (typeof currentSlug === 'string' && currentSlug) {
+      if ('slug' in updates) updates.slug = currentSlug;
+    } else {
+      const excludeIds = [existing.id];
+      let reused: string | null = null;
+      const supersedesRef =
+        typeof existing.supersedes === 'string' && existing.supersedes.trim()
+          ? existing.supersedes.trim()
+          : null;
+      if (supersedesRef) {
+        const target = await loadSubmissionByIdOrSlug(ctx.db, supersedesRef);
+        if (target && target.id !== existing.id && typeof target.slug === 'string' && target.slug) {
+          excludeIds.push(target.id);
+          // Keep the published URL stable across revisions when the old slug is free for reuse.
+          if (!(await slugOwnedByOther(ctx.db, target.slug, excludeIds))) reused = target.slug;
+        }
+      }
+      if (reused) {
+        updates.slug = reused;
+      } else {
+        const titleForSlug = typeof updates.title === 'string' ? updates.title : existing.title;
+        const base = generateSubmissionSlug(titleForSlug, parseExtras(existing));
+        updates.slug = await uniqueGeneratedSlug(ctx.db, base, excludeIds);
+      }
+    }
+  }
 
   // Status transition side effects.
   if (typeof updates.status === 'string') {
     const status = updates.status as SubmissionStatus;
     if (status === 'approved') {
       updates.held = 0;
-      if (!existing.approved_at) updates.approved_at = nowIso;
+      if (!existing.approved_at || existing.status !== 'approved') updates.approved_at = nowIso;
       if (!existing.reviewed_at || existing.status !== 'approved') updates.reviewed_at = nowIso;
     } else if (status === 'needs_changes' || status === 'declined') {
       updates.held = 0;
       updates.reviewed_at = nowIso;
+      updates.approved_at = null;
     } else if (status === 'pending') {
       updates.held = 0;
+      updates.approved_at = null;
     } else if (status === 'in_review') {
       if (!('held' in updates)) updates.held = existing.held;
       if (existing.status !== 'in_review') updates.reviewed_at = nowIso;
-    }
-    if (!('reviewer_note' in updates || 'reviewerNote' in updates)) {
-      // preserve existing reviewer_note
+      updates.approved_at = null;
     }
   }
   if ('reviewer' in updates && updates.reviewer !== null) {
@@ -2793,6 +3104,7 @@ async function handleAdminPatch(
   const columns = Object.keys(updates).filter((key) =>
     [
       'status',
+      'title',
       'reviewer_note',
       'reviewer',
       'slug',
@@ -2822,6 +3134,7 @@ async function handleAdminPatch(
     ctx.db,
     [CACHE_META_PENDING_KEY, CACHE_META_APPROVED_KEY],
     nowIso,
+    ctx.kv,
   );
   const row = await loadSubmissionById(ctx.db, existing.id);
   if (!row) {
@@ -2832,7 +3145,10 @@ async function handleAdminPatch(
     row,
     voteEntries.get(row.id) ?? buildVoteSummaryEntry(row.id, undefined, nowIso),
   );
-  return jsonResponse({ ok: true, submission: detail }, { corsOrigin: ctx.corsOrigin });
+  return jsonResponse(
+    { ok: true, published: row.status === 'approved', submission: detail },
+    { corsOrigin: ctx.corsOrigin },
+  );
 }
 
 async function handleAdminDelete(ctx: AtlasContext, id: string): Promise<Response> {
@@ -2850,6 +3166,7 @@ async function handleAdminDelete(ctx: AtlasContext, id: string): Promise<Respons
     ctx.db,
     [CACHE_META_PENDING_KEY, CACHE_META_APPROVED_KEY],
     nowIso,
+    ctx.kv,
   );
   return jsonResponse({ ok: true, deleted: true, id: existing.id }, { corsOrigin: ctx.corsOrigin });
 }
@@ -2917,6 +3234,7 @@ async function handleAdminMerge(
     ctx.db,
     [CACHE_META_PENDING_KEY, CACHE_META_APPROVED_KEY],
     nowIso,
+    ctx.kv,
   );
   const row = await loadSubmissionById(ctx.db, target.id);
   if (!row) {
@@ -3004,9 +3322,18 @@ export async function handleAtlasAdmin(
   ctx: AtlasContext,
   path: string,
 ): Promise<Response> {
-  const auth = await verifyAdminRequest(request, ctx.env);
+  const auth = await verifyAdminRequest(request, ctx.env, ctx.db);
   if (!auth.ok) {
-    return adminJsonError(auth.status, auth.error, auth.message, ctx.corsOrigin);
+    return adminJsonError(
+      auth.status,
+      auth.error,
+      auth.message,
+      ctx.corsOrigin,
+      undefined,
+      auth.retryAfter
+        ? { 'Retry-After': String(auth.retryAfter), ...(auth.status === 429 ? { 'Cache-Control': 'no-store' } : {}) }
+        : undefined,
+    );
   }
   const url = new URL(request.url);
 

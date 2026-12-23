@@ -57,6 +57,7 @@ export interface KVGetOptions {
 export interface KVNamespaceLike {
   get(key: string, options?: KVGetOptions | 'text' | 'json'): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete?(key: string): Promise<void>;
 }
 
 /** Minimal structural D1 types (no workers-types dependency). */

@@ -86,6 +86,7 @@ function makeSubmissionBody(
 function makeKv(initial: Record<string, string> = {}) {
   const store = new Map<string, string>(Object.entries(initial));
   const puts: Array<{ key: string; value: string }> = [];
+  const deletes: string[] = [];
   const kv: KVNamespaceLike = {
     async get(key) {
       return store.get(key) ?? null;
@@ -94,8 +95,12 @@ function makeKv(initial: Record<string, string> = {}) {
       store.set(key, value);
       puts.push({ key, value });
     },
+    async delete(key) {
+      store.delete(key);
+      deletes.push(key);
+    },
   };
-  return { kv, store, puts };
+  return { kv, store, puts, deletes };
 }
 
 function makeD1(): SqliteD1 {
@@ -678,9 +683,10 @@ describe('admin API', () => {
     expect(feedItem).not.toHaveProperty('filterReasonCodes');
     expect(feedItem).not.toHaveProperty('held');
 
-    // Non-approved status values are not exposed by the public feed.
-    const badFeed = await handleRequest(req('/v1/atlas/submissions?status=pending'), env);
+    // Unknown status values are rejected by the public feed.
+    const badFeed = await handleRequest(req('/v1/atlas/submissions?status=bogus'), env);
     expect(badFeed.status).toBe(400);
+    expect((await badFeed.json()).error).toBe('invalid_status');
 
     // Public detail exposes reviewer feedback for approved builds.
     const pubDetail: any = await (
@@ -806,6 +812,254 @@ describe('admin API', () => {
         env,
       )).status,
     ).toBe(400);
+  });
+
+  it('approving publishes live with generated unique slugs, title tweak, cache invalidation and truthful status feeds', async () => {
+    const db = makeD1();
+    const { kv, puts, deletes } = makeKv();
+    const env = makeEnv(db, kv);
+    installTurnstileMock();
+    const a = await submit(env, makeSubmissionBody({ build: makeBuild({ id: 'pub_a' }) }));
+    const b = await submit(env, makeSubmissionBody({ build: makeVariantBuild('pub_b', { id: 'pub_b' }) }));
+    const c = await submit(env, makeSubmissionBody({ build: makeVariantBuild('pub_c', { id: 'pub_c' }) }));
+    expect([a.status, b.status, c.status]).toEqual([201, 201, 201]);
+    const idA = a.json.submission.id as string;
+    const idB = b.json.submission.id as string;
+    const idC = c.json.submission.id as string;
+
+    // Prime both public list caches before mutating.
+    const pendingPrime: any = await (await handleRequest(req('/v1/atlas/pending'), env)).json();
+    expect(pendingPrime.pending).toHaveLength(3);
+    const approvedPrime: any = await (await handleRequest(req('/v1/atlas/submissions?status=approved'), env)).json();
+    expect(approvedPrime.submissions).toHaveLength(0);
+
+    // Approve A with a title tweak; the slug is generated from the tweaked title.
+    const patchA = await handleRequest(
+      jsonReq(`/v1/admin/submissions/${idA}`, 'PATCH', {
+        status: 'approved',
+        title: 'Cleric Angel Wall Deluxe',
+        reviewer: 'Owner',
+        reviewer_note: 'Looks great',
+      }, adminHeaders()),
+      env,
+    );
+    expect(patchA.status).toBe(200);
+    const patchedA: any = await patchA.json();
+    expect(patchedA.published).toBe(true);
+    expect(patchedA.submission).toMatchObject({
+      status: 'approved',
+      title: 'Cleric Angel Wall Deluxe',
+      slug: 'cleric-angel-wall-deluxe',
+      held: false,
+      reviewer: 'Owner',
+    });
+    expect(patchedA.submission.approvedAt).toBeTruthy();
+    expect(deletes).toContain(SUBMISSIONS_APPROVED_KV_KEY);
+    expect(deletes).toContain(SUBMISSIONS_PENDING_KV_KEY);
+
+    // Approve B (same original title) -> base slug; C -> unique -2 suffix.
+    const patchB: any = await (await handleRequest(
+      jsonReq(`/v1/admin/submissions/${idB}`, 'PATCH', { status: 'approved' }, adminHeaders()),
+      env,
+    )).json();
+    expect(patchB.submission.slug).toBe('cleric-angel-wall');
+    const patchC: any = await (await handleRequest(
+      jsonReq(`/v1/admin/submissions/${idC}`, 'PATCH', { status: 'approved' }, adminHeaders()),
+      env,
+    )).json();
+    expect(patchC.submission.slug).toBe('cleric-angel-wall-2');
+
+    // Explicit slug conflicts are rejected and do not mutate the row.
+    const conflict = await handleRequest(
+      jsonReq(`/v1/admin/submissions/${idC}`, 'PATCH', { slug: 'cleric-angel-wall' }, adminHeaders()),
+      env,
+    );
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()).fieldErrors.slug).toBeTruthy();
+
+    // Approved feed sees A/B/C immediately with slug + build, never pending rows.
+    const feed: any = await (await handleRequest(req('/v1/atlas/submissions?status=approved'), env)).json();
+    expect(feed.status).toBe('approved');
+    expect(feed.submissions.map((s: any) => s.slug).sort()).toEqual([
+      'cleric-angel-wall',
+      'cleric-angel-wall-2',
+      'cleric-angel-wall-deluxe',
+    ]);
+    const feedA = feed.submissions.find((s: any) => s.id === idA);
+    expect(feedA.title).toBe('Cleric Angel Wall Deluxe');
+    expect(feedA.build.specializationId).toBe('spec:cleric');
+    expect(feedA).not.toHaveProperty('filterReasonCodes');
+    expect(feedA).not.toHaveProperty('held');
+    expect(puts.some((p) => p.key === SUBMISSIONS_APPROVED_KV_KEY)).toBe(true);
+
+    // Declining requires a reviewer note; then the row leaves pending/approved feeds.
+    const noNote = await handleRequest(
+      jsonReq(`/v1/admin/submissions/${idB}`, 'PATCH', { status: 'declined' }, adminHeaders()),
+      env,
+    );
+    expect(noNote.status).toBe(400);
+    expect((await noNote.json()).fieldErrors.reviewer_note).toBeTruthy();
+    const declined = await handleRequest(
+      jsonReq(`/v1/admin/submissions/${idB}`, 'PATCH', {
+        status: 'declined',
+        reviewer_note: 'Not legal yet',
+      }, adminHeaders()),
+      env,
+    );
+    expect(declined.status).toBe(200);
+    const declinedJson: any = await declined.json();
+    expect(declinedJson.submission).toMatchObject({ status: 'declined', held: false, reviewerNote: 'Not legal yet' });
+    expect(declinedJson.submission.approvedAt ?? null).toBeNull();
+
+    const pendingAfter: any = await (await handleRequest(req('/v1/atlas/pending'), env)).json();
+    expect(pendingAfter.pending).toHaveLength(0);
+    const inReviewFeed: any = await (await handleRequest(req('/v1/atlas/submissions?status=in_review'), env)).json();
+    expect(inReviewFeed.status).toBe('in_review');
+    expect(inReviewFeed.submissions).toHaveLength(0);
+    const approvedAfter: any = await (await handleRequest(req('/v1/atlas/submissions?status=approved'), env)).json();
+    expect(approvedAfter.submissions.map((s: any) => s.id)).not.toContain(idB);
+    const declinedFeed: any = await (await handleRequest(req('/v1/atlas/submissions?status=declined'), env)).json();
+    expect(declinedFeed.status).toBe('declined');
+    expect(declinedFeed.submissions.map((s: any) => s.id)).toEqual([idB]);
+    expect(declinedFeed.submissions[0].reviewerNote).toBe('Not legal yet');
+    expect(declinedFeed.submissions[0]).not.toHaveProperty('filterReasonCodes');
+    const needsChangesFeed: any = await (await handleRequest(req('/v1/atlas/submissions?status=needs_changes'), env)).json();
+    expect(needsChangesFeed.status).toBe('needs_changes');
+    expect(needsChangesFeed.submissions).toHaveLength(0);
+
+    // Owner queue: review filter excludes declined; declined filter includes it; counts are truthful.
+    const reviewQueue: any = await (await handleRequest(req('/v1/admin/queue?status=review', { headers: adminHeaders() }), env)).json();
+    expect(reviewQueue.submissions).toHaveLength(0);
+    expect(reviewQueue.counts.review).toBe(0);
+    const declinedQueue: any = await (await handleRequest(req('/v1/admin/queue?status=declined', { headers: adminHeaders() }), env)).json();
+    expect(declinedQueue.submissions.map((s: any) => s.id)).toEqual([idB]);
+    expect(declinedQueue.counts).toMatchObject({
+      pending: 0,
+      in_review: 0,
+      review: 0,
+      approved: 2,
+      declined: 1,
+      all: 3,
+    });
+    // Queue rows carry a bounded preview for cards (no full build).
+    expect(declinedQueue.submissions[0].preview.party).toHaveLength(6);
+    expect(declinedQueue.submissions[0]).not.toHaveProperty('build');
+  });
+
+  it('publishes a revision onto the superseded slug and keeps the public approved feed deduped', async () => {
+    const db = makeD1();
+    const { kv } = makeKv();
+    const env = makeEnv(db, kv);
+    installTurnstileMock();
+    const base = await submit(env, makeSubmissionBody({ build: makeBuild({ id: 'rev_base' }) }));
+    const baseId = base.json.submission.id as string;
+    const approveBase: any = await (await handleRequest(
+      jsonReq(`/v1/admin/submissions/${baseId}`, 'PATCH', { status: 'approved' }, adminHeaders()),
+      env,
+    )).json();
+    expect(approveBase.submission.slug).toBe('cleric-angel-wall');
+
+    const revision = await submit(
+      env,
+      makeSubmissionBody({
+        build: makeVariantBuild('rev2', { id: 'rev_2', name: 'Revised Build' }),
+        meta: { title: 'Cleric Angel Wall Revised', supersedes: 'cleric-angel-wall' },
+      }),
+    );
+    expect(revision.status).toBe(201);
+    expect(revision.json.submission.revision).toBe(2);
+    const revId = revision.json.submission.id as string;
+    const approveRev: any = await (await handleRequest(
+      jsonReq(`/v1/admin/submissions/${revId}`, 'PATCH', { status: 'approved' }, adminHeaders()),
+      env,
+    )).json();
+    expect(approveRev.submission.slug).toBe('cleric-angel-wall');
+    expect(approveRev.submission.revisionNumber).toBe(2);
+
+    const feed: any = await (await handleRequest(req('/v1/atlas/submissions?status=approved'), env)).json();
+    expect(feed.submissions).toHaveLength(1);
+    expect(feed.submissions[0].id).toBe(revId);
+    expect(feed.submissions[0].publishedRevision).toBe(2);
+    const bySlug: any = await (await handleRequest(req('/v1/atlas/submissions/cleric-angel-wall'), env)).json();
+    expect(bySlug.submission.id).toBe(revId);
+    // Owner history retains both approved rows.
+    const queue: any = await (await handleRequest(req('/v1/admin/queue?status=approved', { headers: adminHeaders() }), env)).json();
+    expect(queue.counts.approved).toBe(2);
+  });
+
+  it('rate limits failed admin auth per IP without leaking tokens or blocking valid credentials', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const ip = '198.51.100.7';
+    let last: Response | null = null;
+    for (let i = 0; i < 21; i += 1) {
+      last = await handleRequest(
+        req('/v1/admin/queue', { headers: { Authorization: 'Bearer wrong-token', 'CF-Connecting-IP': ip } }),
+        env,
+      );
+      if (i < 20) expect(last.status).toBe(401);
+    }
+    expect(last!.status).toBe(429);
+    expect(last!.headers.get('retry-after')).toBeTruthy();
+    const body: any = await last!.json();
+    expect(body.error).toBe('rate_limited');
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain('wrong-token');
+    expect(serialized).not.toContain(ADMIN_TOKEN);
+    const rawKeys: any = db.raw.prepare('SELECT bucket_key FROM rate_limits').all();
+    expect(JSON.stringify(rawKeys)).not.toContain(ip);
+
+    // Same IP with the real token still works; another IP is not blocked.
+    const ok = await handleRequest(
+      req('/v1/admin/queue', { headers: { ...adminHeaders(), 'CF-Connecting-IP': ip } }),
+      env,
+    );
+    expect(ok.status).toBe(200);
+    const otherIp = await handleRequest(
+      req('/v1/admin/queue', { headers: { 'X-Admin-Token': ADMIN_TOKEN, 'CF-Connecting-IP': '198.51.100.8' } }),
+      env,
+    );
+    expect(otherIp.status).toBe(200);
+  });
+
+  it('allows CORS for the Pages and local dev origins on admin preflight and responses', async () => {
+    const db = makeD1();
+    const env = makeEnv(db, undefined, {
+      ALLOWED_ORIGIN: 'https://irulansb.github.io,http://localhost:5173,http://127.0.0.1:5173',
+    });
+    for (const origin of ['https://irulansb.github.io', 'http://localhost:5173', 'http://127.0.0.1:5173']) {
+      const pre = await handleRequest(
+        req('/v1/admin/queue', {
+          method: 'OPTIONS',
+          headers: {
+            Origin: origin,
+            'Access-Control-Request-Method': 'PATCH',
+            'Access-Control-Request-Headers': 'authorization,content-type',
+          },
+        }),
+        env,
+      );
+      expect(pre.status).toBe(204);
+      expect(pre.headers.get('access-control-allow-origin')).toBe(origin);
+      expect(pre.headers.get('access-control-allow-headers')).toContain('Authorization');
+      expect(pre.headers.get('access-control-allow-headers')).toContain('Content-Type');
+      expect(pre.headers.get('access-control-allow-methods')).toContain('PATCH');
+      expect(pre.headers.get('access-control-allow-methods')).toContain('DELETE');
+      expect(pre.headers.get('vary')).toBe('Origin');
+    }
+    const evil = await handleRequest(
+      req('/v1/admin/queue', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } }),
+      env,
+    );
+    expect(evil.status).toBe(204);
+    expect(evil.headers.get('access-control-allow-origin')).toBeNull();
+    const denied = await handleRequest(
+      req('/v1/admin/queue', { headers: { Origin: 'https://irulansb.github.io' } }),
+      env,
+    );
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get('cache-control')).toBe('no-store');
+    expect(denied.headers.get('access-control-allow-origin')).toBe('https://irulansb.github.io');
   });
 
   it('rate limits repeated submissions per IP and records counters in D1', async () => {

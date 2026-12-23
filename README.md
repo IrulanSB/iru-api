@@ -23,19 +23,24 @@ Public endpoints:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/atlas/submissions` | Submit a build (`{ build, meta, turnstileToken }`); Turnstile + hashed-IP D1 rate limit + payload validation + duplicate `buildHash` block + deterministic content filter. Clean -> `pending`, suspicious -> held (`in_review`), severe -> `422` generic error. |
-| `GET` | `/v1/atlas/submissions?status=approved` | Approved public feed (`GET /v1/atlas/approved` alias). |
-| `GET` | `/v1/atlas/submissions/{id}` | Public submission detail (also accepts a slug). |
-| `GET` | `/v1/atlas/pending` | Aggregate-only public pending/in-review feed (no builds, internal flags or reason codes). |
+| `GET` | `/v1/atlas/submissions?status=approved` | Approved public feed (`GET /v1/atlas/approved` alias). Default when `status` is omitted; full published build + slug + votes + evidence/reviewer fields. |
+| `GET` | `/v1/atlas/submissions?status=in_review` | Public review queue (aliases `pending`, `review`): `pending` + `in_review` rows only, preview-only shape, never declined/needs_changes/approved. Shares the `/v1/atlas/pending` cache. |
+| `GET` | `/v1/atlas/submissions?status=declined` | Declined public rows only (no admin-only fields). `needs_changes` works the same way. Aliases: `rejected` → declined, `published` → approved. Unknown statuses return `400 invalid_status`. |
+| `GET` | `/v1/atlas/submissions/{id}` | Public submission detail (also accepts a slug; newest approved revision wins when a slug is reused). Truthful `status` + reviewer note for declined/needs_changes/approved. |
+| `GET` | `/v1/atlas/pending` | Aggregate-only public pending/in-review feed (no builds, internal flags or reason codes); never includes declined, needs_changes or approved rows. |
 | `POST` | `/v1/atlas/submissions/{id}/vote` | Anonymous ballot (`{ vote: "up"|"down"|null, reaction?, ballotToken?, turnstileToken? }`); Turnstile required on the first ballot, Worker returns an HMAC-signed ballot token; one ballot per submission via upsert. |
 | `POST` | `/v1/atlas/submissions/{id}/reaction` | Optional one emoji reaction per ballot (`heart`, `laugh`, `hooray`, `confused`, `rocket`, `eyes`). |
 | `GET` | `/v1/atlas/votes?ids={id1},{id2}` | Vote/reaction summaries by submission id (legacy `?issues=` still works). Send `ballotToken` query param or `X-Ballot-Token` header to include the ballot's own vote. |
 | `GET` | `/v1/atlas/submissions/{id}/votes` | Single submission vote summary + ballot own state (also `/v1/atlas/votes/summary?ids=...`). |
 
-Admin endpoints (`Authorization: Bearer <ADMIN_TOKEN>` or `X-Admin-Token`, constant-time compared; `ADMIN_TOKEN` unset -> `503`):
+Admin endpoints (`Authorization: Bearer <ADMIN_TOKEN>` or `X-Admin-Token`, constant-time compared; `ADMIN_TOKEN` unset -> `503`; failed auth is rate-limited per IP at 20 failures / 15 min -> `429` with `Retry-After`, and `Cache-Control: no-store` is set on every admin response):
 
-- `GET /v1/admin/queue?status=pending|in_review|held|needs_changes|declined|approved|all&limit=&offset=`
+- `GET /v1/admin/queue?status=pending|in_review|review|held|needs_changes|declined|approved|all&limit=&offset=` (`review` = `pending` + `in_review`; aliases `published` -> approved, `rejected` -> declined; each row includes a bounded `preview`; `counts` includes `review`)
 - `GET /v1/admin/submissions/{id}` (includes `filterReasonCodes`, `held`, build, votes)
-- `PATCH /v1/admin/submissions/{id}` (`status`, `reviewer_note`, `reviewer`, `slug`, `evidence`, `revision_number`, `revision_history`, `supersedes`, `held`, `filter_reason_codes`, `clear_filter_reasons`)
+- `PATCH /v1/admin/submissions/{id}` (`status`, `title`, `reviewer_note`, `reviewer`, `slug`, `evidence`, `revision_number`, `revision_history`, `supersedes`, `held`, `filter_reason_codes`, `clear_filter_reasons`)
+  - `status=approved` **publishes live immediately** in D1 (no local commit, git push or deploy): auto-generates a unique kebab-case `slug` from the title (or reuses the superseded approved slug for revisions), sets `held=0`, `reviewed_at`, `approved_at`, and invalidates the pending + approved KV caches (D1 cache version bump + best-effort KV delete). An explicit `slug` already used by another submission returns `409 slug_taken`.
+  - `status=declined` or `needs_changes` requires a non-empty `reviewer_note` (new or already stored); clears `held` and `approved_at` so the row disappears from public pending/approved feeds.
+  - `title` is an optional single-line tweak (3-70 chars, no control characters).
 - `DELETE /v1/admin/submissions/{id}`
 - `POST /v1/admin/submissions/{id}/merge` (`{ targetId }` to merge the path submission into the target, or `{ sourceId }` to merge that duplicate into the path submission)
 - `POST /v1/admin/rebuild-cache` (forces pending + approved KV cache writes)
@@ -43,7 +48,9 @@ Admin endpoints (`Authorization: Bearer <ADMIN_TOKEN>` or `X-Admin-Token`, const
 
 Public write endpoints return `503` when `TURNSTILE_SECRET` is not configured. `/health` exposes `turnstileSiteKey`/`turnstileRequired` when Turnstile is configured. Secrets (`ADMIN_TOKEN`, `TURNSTILE_SECRET`, `BALLOT_SECRET`, optional `GITHUB_TOKEN`) are set with `npx wrangler secret put <NAME>` and never committed.
 
-### Owner pipeline / admin client env contract
+### Owner publish flow
+
+The primary owner flow is the in-app **Owner** page on the Siralim Atlas site (`#/owner`, linked from the footer next to Changelog): enter `ADMIN_TOKEN` once on the owner's browser, review the live queue, and click **Approve & publish** (optional title/slug tweak) — the Worker writes D1 and invalidates the public caches, so the build appears in Shared builds on the live site immediately with no terminal, local server, git commit or deploy step. **Decline**, **Needs changes**, **Delete** and **Merge duplicate** also work directly from that page. The local Node console (`tools/owner-console`) and Python pipeline (`pipeline/submission_queue.py`, `pipeline/publish_submission.py`) remain available as offline/fallback tooling; their local git commit is no longer required for publication.
 
 The Atlas owner tools (`pipeline/submission_queue.py`, `pipeline/publish_submission.py`) talk to the admin API with:
 
@@ -119,8 +126,8 @@ Static sites on GitHub Pages (no server, no secrets)
 | `src/filter.ts` + `src/assets/lexicon.json` | Deterministic content-quality filter + bundled LDNOOBW lexicon asset (see `NOTICE.md`); regenerated with `npm run lexicon` (`scripts/fetch-lexicon.mjs`) |
 | `src/core.test.ts` | 54 Vitest unit tests for core helpers (includes ported Siralim Atlas votes worker tests) |
 | `src/index.test.ts` | 56 Vitest endpoint tests with mocked `fetch` + in-memory KV (votes/pending/all legacy endpoints/cron/CORS/errors) |
-| `src/atlas.test.ts` | 17 Vitest D1-backed tests (node:sqlite adapter in `src/test_d1.ts`) covering submissions, filter holds/rejects, ballots, admin API, rate limits |
-| `src/filter.test.ts` | 13 Vitest filter/normalization/heuristics tests (140 tests total across 4 files) |
+| `src/atlas.test.ts` | 21 Vitest D1-backed tests (node:sqlite adapter in `src/test_d1.ts`) covering submissions, filter holds/rejects, ballots, admin API, live publish/slug/cache invalidation, public status feeds, auth rate limits, CORS allowlist, rate limits |
+| `src/filter.test.ts` | 13 Vitest filter/normalization/heuristics tests (144 tests total across 4 files) |
 | `package.json` + `package-lock.json` | Scripts: `test`, `typecheck`, `dev`, `deploy`, `lexicon`; devDependencies only (TypeScript, Vitest, Wrangler) |
 | `tsconfig.json`, `vitest.config.ts` | Typecheck + test config |
 | `.dev.vars.example` | Copy to `.dev.vars` (gitignored) for local secrets (`GITHUB_TOKEN`, `ADMIN_TOKEN`, `TURNSTILE_SECRET`, `BALLOT_SECRET`, `TURNSTILE_SITE_KEY`) |
@@ -624,7 +631,7 @@ Edit `[vars]` in `wrangler.toml` (or the Cloudflare dashboard vars) and redeploy
 | `FE_REPO` | `"FE-Field-Guide"` | Repo for FE project metadata/summary and default cron warm-up. Verified actual repo: `IrulanSB/FE-Field-Guide` (Pages URL works). |
 | `ALLOWED_REPOS` | `"siralim-atlas,FE-Field-Guide,IrulanSB.github.io,iru-api"` | Generic `/v1/repos/:repo/*` allowlist; comma-separated names, optional `owner/repo` under `GITHUB_OWNER`. Case-insensitive. |
 | `CACHE_TTL_SECONDS` | `"3600"` | Fresh cache TTL (1 hour). Non-positive/invalid → `3600`; values below 60 are clamped to 60 (KV minimum). KV retention remains 30 days. |
-| `ALLOWED_ORIGIN` | `"*"` | CORS origin: `"*"` or comma-separated allowlist (e.g. `"https://irulansb.github.io"`). Matching echoes the request `Origin` + `Vary: Origin`; non-matching/no-Origin gets no CORS header. Preflight still returns `204`. Not an auth boundary. |
+| `ALLOWED_ORIGIN` | `"https://irulansb.github.io,http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,http://localhost:3000,http://127.0.0.1:3000"` | CORS origin allowlist: `"*"` or comma-separated origins. Matching echoes the request `Origin` + `Vary: Origin`; non-matching/no-Origin gets no CORS header. `OPTIONS` preflight returns `204` with `Authorization`/`Content-Type` headers and `GET, POST, PATCH, DELETE, OPTIONS`. Not an auth boundary. |
 | `ATLAS_SITE_URL` | `"https://irulansb.github.io/siralim-atlas/"` | Homepage URL in summary and base for sharedBuilds Pages fallback; normalized to trailing slash. |
 | `FE_SITE_URL` | `"https://irulansb.github.io/FE-Field-Guide/"` | Homepage URL for FE project in summary; normalized to trailing slash. |
 

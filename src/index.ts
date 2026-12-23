@@ -2099,6 +2099,10 @@ export async function runScheduledWarmup(env: Env): Promise<WarmupStepResult[]> 
   };
 
   await run('/v1/atlas/pending?refresh=1');
+  // D1-backed approved feed warm-up (only when the native Atlas database is bound).
+  if (getAtlasDb(env)) {
+    await run('/v1/atlas/submissions?status=approved&refresh=1');
+  }
 
   const shared = await fetchSharedBuildCandidates(config);
   if (shared.ok) {
