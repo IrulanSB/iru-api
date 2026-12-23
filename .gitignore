@@ -6,3 +6,7 @@ node_modules/
 dist/
 coverage/
 *.log
+.admin-token*
+.iru-api-token*
+.turnstile*
+.ballot-secret*

@@ -17,8 +17,17 @@ compatibility_date = "2026-01-01"
 # Create with: npx wrangler kv namespace create IRU_KV
 [[kv_namespaces]]
 binding = "IRU_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "8f799ecf84254f8aadce1e08dd191330"
 # preview_id = "REPLACE_WITH_YOUR_PREVIEW_KV_NAMESPACE_ID" # optional: npx wrangler dev --remote
+
+# v4.0.0 D1 database: source of truth for Atlas submissions/votes/reactions/rate limits.
+# Create with: npx wrangler d1 create iru-api-atlas
+# Apply schema: npx wrangler d1 migrations apply ATLAS_DB --remote
+[[d1_databases]]
+binding = "ATLAS_DB"
+database_name = "iru-api-atlas"
+database_id = "6729e4dc-588f-4a1e-94d7-b3b1b70d70e2"
+migrations_dir = "migrations"
 
 [vars]
 GITHUB_OWNER = "IrulanSB"
@@ -32,11 +41,19 @@ CACHE_TTL_SECONDS = "3600"
 ALLOWED_ORIGIN = "*"
 ATLAS_SITE_URL = "https://irulansb.github.io/siralim-atlas/"
 FE_SITE_URL = "https://irulansb.github.io/FE-Field-Guide/"
+# Public Turnstile site key (safe to expose; set after creating the widget).
+# Secret TURNSTILE_SECRET / ADMIN_TOKEN / BALLOT_SECRET are Worker secrets only.
+TURNSTILE_SITE_KEY = "0x4AAAAAAG9UkVAenfInN-2U"
 
 # Hourly warm-up at :17 UTC. Writes are bounded (~7-9 KV puts per run, under ~220/day).
 [triggers]
 crons = ["17 * * * *"]
 
+# Secrets (never put these in [vars] or commit them):
+#   npx wrangler secret put GITHUB_TOKEN      # optional read-only GitHub PAT
+#   npx wrangler secret put ADMIN_TOKEN       # required for /v1/admin/*
+#   npx wrangler secret put TURNSTILE_SECRET  # required for submissions/votes (503 if missing)
+#   npx wrangler secret put BALLOT_SECRET     # HMAC key for anonymous ballot tokens
 # Optional secret (never put this in [vars] or commit it):
 #   npx wrangler secret put GITHUB_TOKEN
 # A fine-grained read-only GitHub token raises the GitHub API limit from 60 to

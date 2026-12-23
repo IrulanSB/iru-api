@@ -1020,8 +1020,12 @@ describe('input validation, methods, routing, CORS and errors', () => {
       );
       expect(preflight.status).toBe(204);
       expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
-      expect(preflight.headers.get('access-control-allow-methods')).toBe('GET, POST, OPTIONS');
-      expect(preflight.headers.get('access-control-allow-headers')).toBe('Content-Type, Accept');
+      expect(preflight.headers.get('access-control-allow-methods')).toBe(
+        'GET, POST, PATCH, DELETE, OPTIONS',
+      );
+      expect(preflight.headers.get('access-control-allow-headers')).toBe(
+        'Content-Type, Accept, Authorization, X-Admin-Token, X-Ballot-Token',
+      );
       expect(preflight.headers.get('access-control-max-age')).toBe('86400');
     }
 

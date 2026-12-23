@@ -59,9 +59,38 @@ export interface KVNamespaceLike {
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
 }
 
+/** Minimal structural D1 types (no workers-types dependency). */
+export interface D1ResultLike<T = Record<string, unknown>> {
+  success?: boolean;
+  results?: T[];
+  meta?: {
+    changes?: number;
+    last_row_id?: number;
+    duration?: number;
+    [key: string]: unknown;
+  };
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = Record<string, unknown>>(columnName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<D1ResultLike<T>>;
+  run(): Promise<D1ResultLike>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+  batch<T = Record<string, unknown>>(
+    statements: D1PreparedStatementLike[],
+  ): Promise<Array<D1ResultLike<T>>>;
+  exec?(query: string): Promise<unknown>;
+}
+
 export interface Env {
   /** Consolidated KV cache namespace (binding name IRU_KV). */
   IRU_KV?: KVNamespaceLike;
+  /** Cloudflare D1 database binding (source of truth for Atlas submissions/votes). */
+  ATLAS_DB?: D1DatabaseLike;
   GITHUB_OWNER?: string;
   ATLAS_REPO?: string;
   FE_REPO?: string;
@@ -72,6 +101,14 @@ export interface Env {
   FE_SITE_URL?: string;
   /** Optional Worker secret. Never echoed in responses, cache values or logs. */
   GITHUB_TOKEN?: string;
+  /** Worker secret guarding /v1/admin/* (constant-time checked). */
+  ADMIN_TOKEN?: string;
+  /** Worker secret for Turnstile siteverify (public write endpoints return 503 when unset). */
+  TURNSTILE_SECRET?: string;
+  /** Public Turnstile site key exposed via /health. */
+  TURNSTILE_SITE_KEY?: string;
+  /** Worker secret for HMAC-signed anonymous ballot tokens. */
+  BALLOT_SECRET?: string;
 }
 
 /** Minimal structural type for the Cron Triggers event (no workers-types dependency). */
@@ -743,8 +780,9 @@ export const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
 };
 
-export const CORS_ALLOW_METHODS = 'GET, POST, OPTIONS';
-export const CORS_ALLOW_HEADERS = 'Content-Type, Accept';
+export const CORS_ALLOW_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS';
+export const CORS_ALLOW_HEADERS =
+  'Content-Type, Accept, Authorization, X-Admin-Token, X-Ballot-Token';
 export const CORS_MAX_AGE_SECONDS = '86400';
 
 export interface RequestWithHeaders {

@@ -491,7 +491,7 @@ describe('CORS and JSON response helpers', () => {
   it('builds CORS headers with Vary only for non-wildcard origins', () => {
     expect(corsHeaders('*')).toMatchObject({
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     });
     expect(corsHeaders('*')).not.toHaveProperty('Vary');
     expect(corsHeaders('https://app.example')).toMatchObject({
@@ -517,8 +517,12 @@ describe('CORS and JSON response helpers', () => {
     expect(response.status).toBe(204);
     expect(response.body).toBeNull();
     expect(response.headers.get('access-control-allow-origin')).toBe('*');
-    expect(response.headers.get('access-control-allow-methods')).toBe('GET, POST, OPTIONS');
-    expect(response.headers.get('access-control-allow-headers')).toBe('Content-Type, Accept');
+    expect(response.headers.get('access-control-allow-methods')).toBe(
+      'GET, POST, PATCH, DELETE, OPTIONS',
+    );
+    expect(response.headers.get('access-control-allow-headers')).toBe(
+      'Content-Type, Accept, Authorization, X-Admin-Token, X-Ballot-Token',
+    );
     expect(response.headers.get('access-control-max-age')).toBe('86400');
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');

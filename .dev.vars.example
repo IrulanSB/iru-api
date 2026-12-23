@@ -1,5 +1,10 @@
 # Optional local-only secrets for `npx wrangler dev`.
-# Copy this file to `.dev.vars` (gitignored) and paste a fine-grained read-only
-# GitHub token if you want to avoid the 60 requests/hour unauthenticated limit.
+# Copy this file to `.dev.vars` (gitignored) and fill the values you need.
 # Never commit `.dev.vars`.
 GITHUB_TOKEN=
+# v4.0.0 — Admin API / Turnstile / anonymous ballot signing secrets
+ADMIN_TOKEN=
+TURNSTILE_SECRET=
+BALLOT_SECRET=
+# Public Turnstile site key (also configurable in wrangler.toml [vars] once a widget exists)
+TURNSTILE_SITE_KEY=

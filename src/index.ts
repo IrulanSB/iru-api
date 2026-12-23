@@ -22,6 +22,20 @@
  */
 
 import {
+  atlasEndpointIndex,
+  atlasTurnstileHealth,
+  getAtlasDb,
+  handleAtlasAdmin,
+  handleAtlasApprovedFeed,
+  handleAtlasPending,
+  handleAtlasSubmissionCreate,
+  handleAtlasSubmissionDetail,
+  handleAtlasVote,
+  handleAtlasVotesByIds,
+  handleAtlasVoteSummary,
+  type AtlasContext,
+} from './atlas';
+import {
   ATLAS_PENDING_KEY,
   ATLAS_VOTES_KEY,
   DEFAULT_ATLAS_REPO,
@@ -1732,6 +1746,17 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     const config = getConfig(env);
     corsOrigin = resolveCorsOrigin(request, config.allowedOrigin);
     const kv = getKv(env);
+    const atlasDb = getAtlasDb(env);
+    const atlasContext: AtlasContext | null = atlasDb
+      ? {
+          env,
+          db: atlasDb,
+          kv,
+          corsOrigin,
+          ttlSeconds: config.ttlSeconds,
+          repoFull: config.repoFull,
+        }
+      : null;
 
     if (request.method === 'OPTIONS') return preflightResponse(corsOrigin);
 
@@ -1750,11 +1775,173 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return handleSiteHitRequest(request, kv, corsOrigin);
     }
 
+    // ------------------------------------------------------------------
+    // Backend-native Atlas submissions / votes / admin (D1-backed)
+    // ------------------------------------------------------------------
+    if (path === '/v1/atlas/submissions') {
+      if (request.method === 'POST') {
+        if (!atlasContext) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: 'database_unavailable',
+              message: 'Submission storage is temporarily unavailable.',
+            },
+            { status: 503, corsOrigin },
+          );
+        }
+        return handleAtlasSubmissionCreate(request, atlasContext);
+      }
+      if (request.method === 'GET') {
+        if (!atlasContext) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: 'database_unavailable',
+              message: 'Submission storage is temporarily unavailable.',
+            },
+            { status: 503, corsOrigin },
+          );
+        }
+        return handleAtlasApprovedFeed(request, atlasContext, url.searchParams.get('status'));
+      }
+      return methodNotAllowed(
+        'GET, POST, OPTIONS',
+        'Only GET, POST and OPTIONS are supported for this endpoint.',
+        corsOrigin,
+      );
+    }
+
+    if (path === '/v1/atlas/approved') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAtlasApprovedFeed(request, atlasContext, 'approved');
+    }
+
+    const submissionActionMatch =
+      /^\/v1\/atlas\/submissions\/([^/]+)\/(vote|votes|reaction|reactions)$/.exec(path);
+    if (submissionActionMatch) {
+      const decodedId = decodeSegment(submissionActionMatch[1]);
+      const action = submissionActionMatch[2];
+      if (!decodedId || decodedId.length > 120) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Submission id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      if (request.method === 'POST') {
+        if (action === 'reaction' || action === 'reactions') {
+          return handleAtlasVote(request, atlasContext, decodedId, 'reaction');
+        }
+        return handleAtlasVote(request, atlasContext, decodedId, 'vote');
+      }
+      if (request.method === 'GET' && (action === 'vote' || action === 'votes')) {
+        return handleAtlasVoteSummary(request, atlasContext, decodedId);
+      }
+      return methodNotAllowed(
+        action === 'vote' || action === 'votes' ? 'GET, POST, OPTIONS' : 'POST, OPTIONS',
+        'Method is not supported for this endpoint.',
+        corsOrigin,
+      );
+    }
+
+    if (path === '/v1/atlas/votes/summary') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAtlasVoteSummary(request, atlasContext);
+    }
+
+    if (path === '/v1/atlas/votes' && url.searchParams.has('ids')) {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAtlasVotesByIds(request, atlasContext);
+    }
+
+    if (path === '/v1/admin' || path.startsWith('/v1/admin/')) {
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Admin storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAtlasAdmin(request, atlasContext, path);
+    }
+
     if (request.method !== 'GET') {
       return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
     }
 
+    const submissionDetailMatch = /^\/v1\/atlas\/submissions\/([^/]+)$/.exec(path);
+    if (submissionDetailMatch) {
+      const decodedId = decodeSegment(submissionDetailMatch[1]);
+      if (!decodedId || decodedId.length > 120) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Submission id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAtlasSubmissionDetail(request, atlasContext, decodedId);
+    }
+
     if (path === '/health') {
+      const turnstileHealth = atlasTurnstileHealth(env);
       return jsonResponse(
         {
           ok: true,
@@ -1763,6 +1950,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           repo: config.repoFull,
           cacheTtlSeconds: config.ttlSeconds,
           kvRetentionSeconds: KV_RETENTION_SECONDS,
+          ...(atlasDb ? { atlasDb: true } : {}),
+          ...turnstileHealth,
           time: new Date().toISOString(),
         },
         { corsOrigin },
@@ -1770,6 +1959,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
 
     if (path === '/') {
+      const extras =
+        atlasDb || env?.TURNSTILE_SECRET || env?.TURNSTILE_SITE_KEY
+          ? atlasEndpointIndex()
+          : {};
       return jsonResponse(
         {
           ok: true,
@@ -1779,7 +1972,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           cacheTtlSeconds: config.ttlSeconds,
           kvRetentionSeconds: KV_RETENTION_SECONDS,
           allowedRepos: config.allowedRepos.map((entry) => entry.repo),
-          endpoints: endpointsDocument(),
+          endpoints: { ...endpointsDocument(), ...extras },
           time: new Date().toISOString(),
         },
         { corsOrigin },
@@ -1798,6 +1991,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
 
     if (path === '/v1/atlas/pending' || path === '/pending') {
+      if (atlasContext) return handleAtlasPending(request, atlasContext);
       return handlePendingRequest(config, kv, refresh, corsOrigin);
     }
 
