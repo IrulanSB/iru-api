@@ -849,7 +849,10 @@ export function validateSubmissionPayload(body: Record<string, unknown>): Submis
     }
   }
 
-  // Build validation
+  // Build validation: structural/schema checks only. Siralim build-rule blockers and
+  // warnings (duplicate signature creatures, over-capacity gems, invalid fusions, an
+  // unset/null specialization, bad relics/artifacts/traits, etc.) are intentionally
+  // accepted and stored intact so the owner/reviewer can triage them in the admin console.
   let build: Record<string, unknown> = {};
   if (isRecord(buildSource)) {
     build = buildSource;
@@ -889,12 +892,17 @@ export function validateSubmissionPayload(body: Record<string, unknown>): Submis
         }
       });
     }
-    if (
-      typeof build.specializationId !== 'string' ||
-      !build.specializationId.trim() ||
-      charLen(build.specializationId.trim()) > 120
-    ) {
-      fieldErrors['build.specializationId'] = 'Must be a non-empty string of at most 120 characters.';
+    // `specializationId` is nullable in the canonical Atlas build shape (a build with no
+    // specialization chosen is an info/warning-level rule issue, not a malformed payload).
+    // The key must still be present and be null or a non-empty string of at most 120 chars.
+    if (build.specializationId !== null) {
+      if (
+        typeof build.specializationId !== 'string' ||
+        !build.specializationId.trim() ||
+        charLen(build.specializationId.trim()) > 120
+      ) {
+        fieldErrors['build.specializationId'] = 'Must be null or a non-empty string of at most 120 characters.';
+      }
     }
     if (build.name !== undefined) {
       if (typeof build.name !== 'string' || charLen(build.name) > 120) {

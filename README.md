@@ -22,7 +22,7 @@ Public endpoints:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/v1/atlas/submissions` | Submit a build (`{ build, meta, turnstileToken }`); Turnstile + hashed-IP D1 rate limit + payload validation + duplicate `buildHash` block + deterministic content filter. Clean -> `pending`, suspicious -> held (`in_review`), severe -> `422` generic error. |
+| `POST` | `/v1/atlas/submissions` | Submit a build (`{ build, meta, turnstileToken }`); Turnstile + hashed-IP D1 rate limit + structural payload validation + duplicate `buildHash` block + deterministic content filter. Clean -> `pending`, suspicious -> held (`in_review`), severe -> `422` generic error. Siralim build-rule blockers/warnings (duplicate signature creatures, over-capacity gems, invalid fusions, unset `specializationId: null`, bad relic/artifact/trait ids, etc.) are not rejected: the full build is stored intact for owner/reviewer triage. |
 | `GET` | `/v1/atlas/submissions?status=approved` | Approved public feed (`GET /v1/atlas/approved` alias). Default when `status` is omitted; full published build + slug + votes + evidence/reviewer fields. |
 | `GET` | `/v1/atlas/submissions?status=in_review` | Public review queue (aliases `pending`, `review`): `pending` + `in_review` rows only, preview-only shape, never declined/needs_changes/approved. Shares the `/v1/atlas/pending` cache. |
 | `GET` | `/v1/atlas/submissions?status=declined` | Declined public rows only (no admin-only fields, preview instead of full build; full build available from the detail endpoint). `needs_changes` works the same way. Aliases: `rejected` → declined, `published` → approved. Unknown statuses return `400 invalid_status`. |
@@ -126,8 +126,8 @@ Static sites on GitHub Pages (no server, no secrets)
 | `src/filter.ts` + `src/assets/lexicon.json` | Deterministic content-quality filter + bundled LDNOOBW lexicon asset (see `NOTICE.md`); regenerated with `npm run lexicon` (`scripts/fetch-lexicon.mjs`) |
 | `src/core.test.ts` | 54 Vitest unit tests for core helpers (includes ported Siralim Atlas votes worker tests) |
 | `src/index.test.ts` | 56 Vitest endpoint tests with mocked `fetch` + in-memory KV (votes/pending/all legacy endpoints/cron/CORS/errors) |
-| `src/atlas.test.ts` | 21 Vitest D1-backed tests (node:sqlite adapter in `src/test_d1.ts`) covering submissions, filter holds/rejects, ballots, admin API, live publish/slug/cache invalidation, public status feeds, auth rate limits, CORS allowlist, rate limits |
-| `src/filter.test.ts` | 13 Vitest filter/normalization/heuristics tests (144 tests total across 4 files) |
+| `src/atlas.test.ts` | 23 Vitest D1-backed tests (node:sqlite adapter in `src/test_d1.ts`) covering submissions (including rule-blocked builds stored for review), filter holds/rejects, ballots, admin API, live publish/slug/cache invalidation, public status feeds, auth rate limits, CORS allowlist, rate limits |
+| `src/filter.test.ts` | 13 Vitest filter/normalization/heuristics tests (146 tests total across 4 files) |
 | `package.json` + `package-lock.json` | Scripts: `test`, `typecheck`, `dev`, `deploy`, `lexicon`; devDependencies only (TypeScript, Vitest, Wrangler) |
 | `tsconfig.json`, `vitest.config.ts` | Typecheck + test config |
 | `.dev.vars.example` | Copy to `.dev.vars` (gitignored) for local secrets (`GITHUB_TOKEN`, `ADMIN_TOKEN`, `TURNSTILE_SECRET`, `BALLOT_SECRET`, `TURNSTILE_SITE_KEY`) |

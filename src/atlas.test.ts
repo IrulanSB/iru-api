@@ -341,6 +341,176 @@ describe('POST /v1/atlas/submissions', () => {
     const badTags = await submit(env, makeSubmissionBody({ meta: { tags: 'tanky' } }));
     expect(badTags.status).toBe(400);
     expect(badTags.json.fieldErrors['meta.tags']).toBeTruthy();
+
+    const missingBuild = await submit(env, { meta: makeMeta(), turnstileToken: 'valid-token' });
+    expect(missingBuild.status).toBe(400);
+    expect(missingBuild.json.fieldErrors.build).toBeTruthy();
+
+    const malformed = await handleRequest(
+      req('/v1/atlas/submissions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10' },
+        body: '{not-json',
+      }),
+      env,
+    );
+    expect(malformed.status).toBe(400);
+    expect(((await malformed.json()) as any).error).toBe('invalid_json');
+  });
+
+  it('accepts builds with Siralim rule blockers/warnings for reviewer triage and stores the full build intact', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    installTurnstileMock();
+
+    const overCapacityGems = Array.from({ length: 10 }, (_, i) => ({
+      spellId: `spell_unknown_${i}`,
+      tier: 99,
+      propertyIds: ['property_unknown', 'property_unknown', null],
+    }));
+    const slot = (overrides: Record<string, unknown> = {}) => ({
+      id: 'slot_1',
+      creatureId: null,
+      fusionId: null,
+      artifact: {
+        typeId: null,
+        tier: 1,
+        extraUpgrade: false,
+        statSlots: [null, null, null],
+        trickSlots: [null, null],
+        spellSlotId: null,
+      },
+      artifactTraitId: null,
+      nether: {
+        enabled: false,
+        rarity: 0,
+        traitIds: [null, null, null],
+        spellIds: [null, null, null],
+        extraGemSlots: 0,
+        note: '',
+      },
+      gems: [],
+      notes: '',
+      ...overrides,
+    });
+    const blockedBuild = makeBuild({
+      id: 'build_blocked',
+      name: 'Blocked Animatus Stack',
+      specializationId: 'spec:animatus',
+      party: [
+        // Duplicate signature creature (Animatus primary twice + once as fusion partner)
+        // and a slot with far more gems than any legal capacity.
+        slot({ id: 'slot_1', creatureId: 'creature_animatus', gems: overCapacityGems }),
+        slot({ id: 'slot_2', creatureId: 'creature_animatus', fusionId: 'creature_missing_partner' }),
+        // Orphan fusion partner (no primary creature) and an invalid fusion id.
+        slot({ id: 'slot_3', fusionId: 'creature_animatus' }),
+        slot({ id: 'slot_4', creatureId: 'creature_test', fusionId: 'creature_test' }),
+        // Unknown artifact/trait/material ids and out-of-range artifact tier.
+        slot({
+          id: 'slot_5',
+          creatureId: 'creature_test',
+          artifact: {
+            typeId: 'artifact_unknown',
+            tier: 99,
+            extraUpgrade: true,
+            statSlots: ['material_unknown', null, null],
+            trickSlots: ['trick_unknown', null],
+            spellSlotId: 'spell_unknown',
+          },
+          artifactTraitId: 'trait_unknown',
+        }),
+        slot({ id: 'slot_6' }),
+      ],
+      perkRanks: { perk_unknown: 99 },
+      anointments: ['perk_unknown', 'perk_unknown'],
+      relics: [
+        { id: 'relic_1', relicId: 'relic_unknown', bearer: 5, rank: 500 },
+        { id: 'relic_2', relicId: 'relic_unknown', bearer: 5, rank: 1 },
+      ],
+    });
+
+    const created = await submit(
+      env,
+      makeSubmissionBody({ build: blockedBuild, meta: { title: 'Blocked Animatus Stack' } }),
+    );
+    expect(created.status).toBe(201);
+    expect(created.json.ok).toBe(true);
+    expect(created.json.submission.status).toBe('pending');
+    expect(created.json.submission.build).toEqual(blockedBuild);
+
+    // Stored pending in D1 with the full rule-invalid build intact (nothing stripped).
+    const row: any = db.raw
+      .prepare('SELECT status, held, build_json FROM submissions WHERE id = ?')
+      .get(created.json.submission.id);
+    expect(row.status).toBe('pending');
+    expect(Number(row.held)).toBe(0);
+    expect(JSON.parse(row.build_json)).toEqual(blockedBuild);
+
+    // Admin detail exposes the full blocked build for reviewer triage.
+    const adminRes = await handleRequest(
+      req(`/v1/admin/submissions/${created.json.submission.id}`, { headers: adminHeaders() }),
+      env,
+    );
+    expect(adminRes.status).toBe(200);
+    const admin: any = await adminRes.json();
+    expect(admin.submission.status).toBe('pending');
+    expect(admin.submission.build).toEqual(blockedBuild);
+
+    // Duplicate protection still applies to rule-blocked builds.
+    const duplicate = await submit(
+      env,
+      makeSubmissionBody({ build: blockedBuild, meta: { title: 'Blocked Animatus Stack Copy' } }),
+    );
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.json).toMatchObject({ ok: false, error: 'duplicate_submission' });
+  });
+
+  it('accepts a no-spec build (specializationId: null) while still rejecting malformed specializationId values', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    installTurnstileMock();
+
+    const noSpecBuild = makeBuild({
+      id: 'build_no_spec',
+      specializationId: null,
+      party: [
+        {
+          id: 'slot_1',
+          creatureId: 'creature_test',
+          fusionId: null,
+          notes: '',
+          nether: { enabled: false, note: '' },
+        },
+      ],
+    });
+    const created = await submit(
+      env,
+      makeSubmissionBody({ build: noSpecBuild, meta: { title: 'No Spec Build' } }),
+    );
+    expect(created.status).toBe(201);
+    expect(created.json.submission.status).toBe('pending');
+    expect(created.json.submission.build.specializationId).toBeNull();
+
+    const wrongType = await submit(
+      env,
+      makeSubmissionBody({ build: makeVariantBuild('bad_spec', { specializationId: 42 }) }),
+    );
+    expect(wrongType.status).toBe(400);
+    expect(wrongType.json.fieldErrors['build.specializationId']).toBeTruthy();
+
+    const { specializationId: _omitted, ...missingKeyBuild } = makeVariantBuild('missing_spec');
+    const missingKey = await submit(env, makeSubmissionBody({ build: missingKeyBuild }));
+    expect(missingKey.status).toBe(400);
+    expect(missingKey.json.fieldErrors['build.specializationId']).toBeTruthy();
+
+    const overlong = await submit(
+      env,
+      makeSubmissionBody({
+        build: makeVariantBuild('long_spec', { specializationId: 's'.repeat(121) }),
+      }),
+    );
+    expect(overlong.status).toBe(400);
+    expect(overlong.json.fieldErrors['build.specializationId']).toBeTruthy();
   });
 
   it('rejects excessive links with a generic 422 and holds suspicious content as in_review with admin-visible reason codes', async () => {
