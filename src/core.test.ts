@@ -491,7 +491,7 @@ describe('CORS and JSON response helpers', () => {
   it('builds CORS headers with Vary only for non-wildcard origins', () => {
     expect(corsHeaders('*')).toMatchObject({
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     });
     expect(corsHeaders('*')).not.toHaveProperty('Vary');
     expect(corsHeaders('https://app.example')).toMatchObject({
@@ -518,7 +518,7 @@ describe('CORS and JSON response helpers', () => {
     expect(response.body).toBeNull();
     expect(response.headers.get('access-control-allow-origin')).toBe('*');
     expect(response.headers.get('access-control-allow-methods')).toBe(
-      'GET, POST, PATCH, DELETE, OPTIONS',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     );
     expect(response.headers.get('access-control-allow-headers')).toBe(
       'Content-Type, Accept, Authorization, X-Admin-Token, X-Ballot-Token',

@@ -445,7 +445,7 @@ export async function verifyAdminRequest(
 // Request helpers + rate limits
 // ---------------------------------------------------------------------------
 
-function getClientIp(request: Request): string {
+export function getClientIp(request: Request): string {
   const direct = request.headers.get('cf-connecting-ip');
   if (direct && direct.trim()) return direct.trim().slice(0, 64);
   const forwarded = request.headers.get('x-forwarded-for');
@@ -453,7 +453,7 @@ function getClientIp(request: Request): string {
   return '0.0.0.0';
 }
 
-async function readJsonBody(
+export async function readJsonBody(
   request: Request,
   maxBytes: number,
 ): Promise<
@@ -498,14 +498,14 @@ async function readJsonBody(
   return { ok: true, body: parsed };
 }
 
-interface RateLimitRule {
+export interface RateLimitRule {
   bucket: string;
   limit: number;
   windowSeconds: number;
   subject: string;
 }
 
-async function consumeRateLimits(
+export async function consumeRateLimits(
   db: D1DatabaseLike,
   secret: string,
   rules: RateLimitRule[],
@@ -542,7 +542,7 @@ async function consumeRateLimits(
   return { ok: true };
 }
 
-function rateLimitedResponse(retryAfter: number, corsOrigin: string | null): Response {
+export function rateLimitedResponse(retryAfter: number, corsOrigin: string | null): Response {
   return jsonResponse(
     {
       ok: false,

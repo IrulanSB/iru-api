@@ -22,6 +22,23 @@
  */
 
 import {
+  accountEndpointIndex,
+  handleAuthLogin,
+  handleAuthLogout,
+  handleAuthPassword,
+  handleAuthRecover,
+  handleAuthRegister,
+  handleMe,
+  type AccountsContext,
+} from './accounts';
+import {
+  handleBuildDelete,
+  handleBuildGet,
+  handleBuildImport,
+  handleBuildList,
+  handleBuildPut,
+} from './builds';
+import {
   atlasEndpointIndex,
   atlasTurnstileHealth,
   getAtlasDb,
@@ -1757,6 +1774,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           repoFull: config.repoFull,
         }
       : null;
+    const accountsContext: AccountsContext | null = atlasDb
+      ? { env, db: atlasDb, corsOrigin }
+      : null;
 
     if (request.method === 'OPTIONS') return preflightResponse(corsOrigin);
 
@@ -1914,6 +1934,126 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return handleAtlasAdmin(request, atlasContext, path);
     }
 
+    // ------------------------------------------------------------------
+    // Workstream D Phase 1: accounts, bearer sessions, cloud builds (D1)
+    // ------------------------------------------------------------------
+    if (
+      path === '/v1/auth/register' ||
+      path === '/v1/auth/login' ||
+      path === '/v1/auth/logout' ||
+      path === '/v1/auth/recover' ||
+      path === '/v1/auth/password'
+    ) {
+      if (request.method !== 'POST') {
+        return methodNotAllowed(
+          'POST, OPTIONS',
+          'Only POST and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Account storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      if (path === '/v1/auth/register') return handleAuthRegister(request, accountsContext);
+      if (path === '/v1/auth/login') return handleAuthLogin(request, accountsContext);
+      if (path === '/v1/auth/logout') return handleAuthLogout(request, accountsContext);
+      if (path === '/v1/auth/recover') return handleAuthRecover(request, accountsContext);
+      return handleAuthPassword(request, accountsContext);
+    }
+
+    if (path === '/v1/me') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Account storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleMe(request, accountsContext);
+    }
+
+    if (path === '/v1/me/builds') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud build storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBuildList(request, accountsContext, url);
+    }
+
+    if (path === '/v1/me/builds/import') {
+      if (request.method !== 'POST') {
+        return methodNotAllowed(
+          'POST, OPTIONS',
+          'Only POST and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud build storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBuildImport(request, accountsContext);
+    }
+
+    const userBuildMatch = /^\/v1\/me\/builds\/([^/]+)$/.exec(path);
+    if (userBuildMatch) {
+      const decodedBuildId = decodeSegment(userBuildMatch[1]);
+      if (decodedBuildId === null) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Build id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud build storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      if (request.method === 'GET') return handleBuildGet(request, accountsContext, decodedBuildId);
+      if (request.method === 'PUT') return handleBuildPut(request, accountsContext, decodedBuildId);
+      if (request.method === 'DELETE') {
+        return handleBuildDelete(request, accountsContext, decodedBuildId, url);
+      }
+      return methodNotAllowed(
+        'GET, PUT, DELETE, OPTIONS',
+        'Only GET, PUT, DELETE and OPTIONS are supported for this endpoint.',
+        corsOrigin,
+      );
+    }
+
     if (request.method !== 'GET') {
       return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
     }
@@ -1972,7 +2112,11 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           cacheTtlSeconds: config.ttlSeconds,
           kvRetentionSeconds: KV_RETENTION_SECONDS,
           allowedRepos: config.allowedRepos.map((entry) => entry.repo),
-          endpoints: { ...endpointsDocument(), ...extras },
+          endpoints: {
+            ...endpointsDocument(),
+            ...extras,
+            ...(accountsContext ? accountEndpointIndex() : {}),
+          },
           time: new Date().toISOString(),
         },
         { corsOrigin },

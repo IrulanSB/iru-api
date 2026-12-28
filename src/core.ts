@@ -781,7 +781,7 @@ export const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
 };
 
-export const CORS_ALLOW_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS';
+export const CORS_ALLOW_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
 export const CORS_ALLOW_HEADERS =
   'Content-Type, Accept, Authorization, X-Admin-Token, X-Ballot-Token';
 export const CORS_MAX_AGE_SECONDS = '86400';
