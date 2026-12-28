@@ -1151,7 +1151,7 @@ describe('cloud builds integration + routing', () => {
       env,
     );
     expect(loginRes.status).toBe(200);
-    expect(install).toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
     const loginJson: any = await loginRes.json();
     const list = await listBuilds(env, loginJson.token);
     expect(list.status).toBe(200);

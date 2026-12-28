@@ -221,6 +221,26 @@ describe('Turnstile + ballot token helpers', () => {
     expect((await verifyTurnstileToken(TURNSTILE_SECRET, '')).ok).toBe(false);
   });
 
+  it('logs sanitized siteverify error codes without leaking the secret or token', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({
+        success: false,
+        'error-codes': ['invalid-input-secret', 'Bad Code <script>', 'invalid-input-secret', 42],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )));
+    const token = 'live-token-must-not-be-logged';
+    const result = await verifyTurnstileToken(TURNSTILE_SECRET, token, '203.0.113.9');
+    expect(result).toEqual({ ok: false, errorCodes: ['invalid-input-secret'] });
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(errorSpy.mock.calls);
+    expect(logged).toContain('invalid-input-secret');
+    expect(logged).not.toContain(TURNSTILE_SECRET);
+    expect(logged).not.toContain(token);
+    expect(logged).not.toContain('Bad Code');
+  });
+
   it('signs, verifies and rejects tampered anonymous ballot tokens', async () => {
     const token = await createBallotToken('a'.repeat(32), BALLOT_SECRET);
     expect(await verifyBallotToken(token, BALLOT_SECRET)).toBe('a'.repeat(32));

@@ -593,11 +593,11 @@ describe('owner submission endpoints', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Revision creation: validation, filter, Turnstile, lock, rate limits
+// Revision creation: validation, filter, lock, rate limits
 // ---------------------------------------------------------------------------
 
 describe('POST /v1/me/submissions/:id/revisions', () => {
-  it('validates payload, Turnstile, content filter holds/rejects and never mutates the live row', async () => {
+  it('validates payload, content filter holds/rejects and never mutates the live row', async () => {
     const db = makeD1();
     const kv = makeKv();
     const env = makeEnv(db, kv.kv);
@@ -646,20 +646,8 @@ describe('POST /v1/me/submissions/:id/revisions', () => {
     expect(malformed.status).toBe(400);
     expect(malformed.json.error).toBe('invalid_json');
 
-    // Turnstile required: bad/missing token -> 403; unset secret -> 503.
-    const badToken = await createRevision(env, alice.token, sub.id, makeRevisionBody({
-      turnstileToken: 'wrong-token',
-    }));
-    expect(badToken.status).toBe(403);
-    expect(badToken.json.error).toBe('turnstile_failed');
-    const missingToken = await createRevision(env, alice.token, sub.id, makeRevisionBody({
-      turnstileToken: '',
-    }));
-    expect(missingToken.status).toBe(403);
+    // Authenticated revisions no longer require Turnstile or TURNSTILE_SECRET.
     const noSecretEnv = makeEnv(db, kv.kv, { TURNSTILE_SECRET: undefined });
-    const unavailable = await createRevision(noSecretEnv, alice.token, sub.id, makeRevisionBody());
-    expect(unavailable.status).toBe(503);
-    expect(unavailable.json.error).toBe('turnstile_unavailable');
 
     // Severe content (excessive links) -> generic 422, nothing stored.
     const links = Array.from({ length: 6 }, (_, i) => `https://spam${i}.example.com`).join(' ');
@@ -675,7 +663,7 @@ describe('POST /v1/me/submissions/:id/revisions', () => {
     const heldBody = makeRevisionBody({
       strategy: `${CLEAN_STRATEGY} See https://example.com/guide for details.`,
     });
-    const held = await createRevision(env, alice.token, sub.id, heldBody);
+    const held = await createRevision(noSecretEnv, alice.token, sub.id, heldBody);
     expect(held.status).toBe(201);
     expect(held.json.revision.status).toBe('in_review');
     expect(JSON.stringify(held.json)).not.toContain('links_present');
@@ -743,7 +731,6 @@ describe('POST /v1/me/submissions/:id/revisions', () => {
       tags: ['new-tag'],
       extras: { turnOrder: 'New turn order', realmDepth: 120, experimental: true },
       evidence: { notes: 'Screenshot attached' },
-      turnstileToken: 'valid-token',
     });
     expect(res.status).toBe(201);
     const rev = res.json.revision;

@@ -9,9 +9,10 @@
  * - Recovery codes: 10 single-use readable codes (80 bits each), stored only as
  *   SHA-256 hashes. Successful recovery replaces all codes, sets the new
  *   password, revokes every session and auto-logs-in with a fresh session.
- * - Login/register/recover/password-change are protected by Turnstile (403 on
- *   failure, 503 when TURNSTILE_SECRET is unset) and D1 rate limits whose keys
- *   hash the client IP / normalized username / user id (raw values never stored).
+ * - Login/register/recover are protected by credential checks and D1 rate limits
+ *   whose keys hash the client IP / normalized username / user id (raw values
+ *   never stored); password-change is bearer-authenticated + rate limited. These
+ *   account flows do not require Turnstile (only public UGC writes do).
  */
 import {
   consumeRateLimits,
@@ -20,7 +21,6 @@ import {
   readJsonBody,
   sha256Hex,
   timingSafeEqualString,
-  verifyTurnstileToken,
   type RateLimitRule,
 } from './atlas';
 import { isRecord, jsonResponse, type D1DatabaseLike, type Env } from './core';
@@ -348,11 +348,6 @@ export function normalizeDisplayName(
   return { ok: true, value: collapsed || fallback };
 }
 
-function extractTurnstileToken(body: Record<string, unknown>): string {
-  const raw = body.turnstileToken ?? body.turnstile_token ?? body['cf-turnstile-response'];
-  return typeof raw === 'string' ? raw : '';
-}
-
 export function extractBearerToken(request: Request): string | null {
   const header = request.headers.get('authorization');
   if (typeof header !== 'string') return null;
@@ -522,22 +517,6 @@ function invalidRecoveryResponse(ctx: AccountsContext): Response {
   );
 }
 
-async function verifyTurnstileOrReject(
-  ctx: AccountsContext,
-  token: string,
-  ip: string,
-): Promise<Response | null> {
-  const turnstileSecret = nonEmptyString(ctx.env.TURNSTILE_SECRET);
-  if (!turnstileSecret) {
-    return errorJson(ctx, 503, 'turnstile_unavailable', 'Account verification is temporarily unavailable.');
-  }
-  const turnstile = await verifyTurnstileToken(turnstileSecret, token, ip);
-  if (!turnstile.ok) {
-    return errorJson(ctx, 403, 'turnstile_failed', 'Human verification failed. Please try again.');
-  }
-  return null;
-}
-
 async function applyRateLimits(
   ctx: AccountsContext,
   rules: Array<{ bucket: string; config: { limit: number; windowSeconds: number }; subject: string }>,
@@ -559,9 +538,6 @@ async function applyRateLimits(
 // ---------------------------------------------------------------------------
 
 export async function handleAuthRegister(request: Request, ctx: AccountsContext): Promise<Response> {
-  if (!nonEmptyString(ctx.env.TURNSTILE_SECRET)) {
-    return errorJson(ctx, 503, 'turnstile_unavailable', 'Account verification is temporarily unavailable.');
-  }
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const ip = getClientIp(request);
@@ -596,9 +572,6 @@ export async function handleAuthRegister(request: Request, ctx: AccountsContext)
   const username = usernameCheck.ok ? usernameCheck.username : '';
   const password = body.password as string;
   const displayName = displayCheck.ok ? displayCheck.value : '';
-
-  const turnstileRejected = await verifyTurnstileOrReject(ctx, extractTurnstileToken(body), ip);
-  if (turnstileRejected) return turnstileRejected;
 
   const existing = await dbFirst<{ id: string }>(
     ctx.db,
@@ -649,9 +622,6 @@ export async function handleAuthRegister(request: Request, ctx: AccountsContext)
 // ---------------------------------------------------------------------------
 
 export async function handleAuthLogin(request: Request, ctx: AccountsContext): Promise<Response> {
-  if (!nonEmptyString(ctx.env.TURNSTILE_SECRET)) {
-    return errorJson(ctx, 503, 'turnstile_unavailable', 'Account verification is temporarily unavailable.');
-  }
   const nowMs = Date.now();
   const ip = getClientIp(request);
   const ipLimited = await applyRateLimits(
@@ -692,9 +662,6 @@ export async function handleAuthLogin(request: Request, ctx: AccountsContext): P
     nowMs,
   );
   if (userLimited) return userLimited;
-
-  const turnstileRejected = await verifyTurnstileOrReject(ctx, extractTurnstileToken(body), ip);
-  if (turnstileRejected) return turnstileRejected;
 
   const user = await dbFirst<UserRow>(
     ctx.db,
@@ -746,9 +713,6 @@ export async function handleAuthLogout(request: Request, ctx: AccountsContext): 
 // ---------------------------------------------------------------------------
 
 export async function handleAuthRecover(request: Request, ctx: AccountsContext): Promise<Response> {
-  if (!nonEmptyString(ctx.env.TURNSTILE_SECRET)) {
-    return errorJson(ctx, 503, 'turnstile_unavailable', 'Account verification is temporarily unavailable.');
-  }
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const ip = getClientIp(request);
@@ -792,9 +756,6 @@ export async function handleAuthRecover(request: Request, ctx: AccountsContext):
     nowMs,
   );
   if (userLimited) return userLimited;
-
-  const turnstileRejected = await verifyTurnstileOrReject(ctx, extractTurnstileToken(body), ip);
-  if (turnstileRejected) return turnstileRejected;
 
   const user = await dbFirst<UserRow>(
     ctx.db,

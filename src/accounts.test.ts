@@ -285,8 +285,7 @@ describe('POST /v1/auth/register', () => {
     const { calls } = installTurnstileMock();
     const res = await register(env);
     expect(res.status).toBe(201);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].secret).toBe(TURNSTILE_SECRET);
+    expect(calls).toHaveLength(0);
     expect(res.res.headers.get('Cache-Control')).toBe('no-store');
     expect(res.json.ok).toBe(true);
     expect(res.json.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
@@ -368,24 +367,17 @@ describe('POST /v1/auth/register', () => {
     expect(userRows(db)).toHaveLength(1);
   });
 
-  it('rejects failed Turnstile with 403 before creating a user, and returns 503 when the secret is unset', async () => {
+  it('does not require Turnstile or TURNSTILE_SECRET (existing rate limits guard registration)', async () => {
     const db = makeD1();
     const env = makeEnv(db);
     const { calls } = installTurnstileMock();
-    const bad = await register(env, { turnstileToken: 'bad-token' });
-    expect(bad.status).toBe(403);
-    expect(bad.json.error).toBe('turnstile_failed');
-    const missing = await register(env, { turnstileToken: '' });
-    expect(missing.status).toBe(403);
-    expect(missing.json.error).toBe('turnstile_failed');
-    // Empty token fails before calling siteverify; only the bad token hits fetch.
-    expect(calls).toHaveLength(1);
-    expect(userRows(db)).toHaveLength(0);
-
-    const unset = await register(makeEnv(db, { TURNSTILE_SECRET: undefined }));
-    expect(unset.status).toBe(503);
-    expect(unset.json.error).toBe('turnstile_unavailable');
-    expect(userRows(db)).toHaveLength(0);
+    const ignoredToken = await register(env, { turnstileToken: 'bad-token' });
+    expect(ignoredToken.status).toBe(201);
+    expect(calls).toHaveLength(0);
+    const unset = await register(makeEnv(db, { TURNSTILE_SECRET: undefined }), { username: 'bob_01', turnstileToken: undefined });
+    expect(unset.status).toBe(201);
+    expect(calls).toHaveLength(0);
+    expect(userRows(db)).toHaveLength(2);
   });
 
   it('rate limits registration by hashed IP and never stores the raw IP', async () => {
@@ -479,18 +471,17 @@ describe('POST /v1/auth/login', () => {
     expect(sessionRows(db)).toHaveLength(1);
   });
 
-  it('rejects failed Turnstile with 403 (like submissions) and 503 when the secret is unset', async () => {
+  it('does not require Turnstile or TURNSTILE_SECRET (credentials + rate limits guard login)', async () => {
     const db = makeD1();
     const env = makeEnv(db);
-    installTurnstileMock();
+    const { calls } = installTurnstileMock();
     await register(env);
-    const bad = await login(env, 'alice_01', PASSWORD, { turnstileToken: 'bad-token' });
-    expect(bad.status).toBe(403);
-    expect(bad.json.error).toBe('turnstile_failed');
-    expect(sessionRows(db)).toHaveLength(1);
-    const unset = await login(makeEnv(db, { TURNSTILE_SECRET: undefined }), 'alice_01', PASSWORD);
-    expect(unset.status).toBe(503);
-    expect(unset.json.error).toBe('turnstile_unavailable');
+    const withToken = await login(env, 'alice_01', PASSWORD, { turnstileToken: 'bad-token' });
+    expect(withToken.status).toBe(200);
+    expect(calls).toHaveLength(0);
+    const unset = await login(makeEnv(db, { TURNSTILE_SECRET: undefined }), 'alice_01', PASSWORD, { turnstileToken: undefined });
+    expect(unset.status).toBe(200);
+    expect(calls).toHaveLength(0);
   });
 
   it('validates payload shape (400 invalid_request)', async () => {
@@ -755,38 +746,29 @@ describe('POST /v1/auth/recover', () => {
     expect(activeSessions).toHaveLength(1);
   });
 
-  it('rejects Turnstile failure without consuming the code and validates payloads', async () => {
+  it('does not require Turnstile, validates payloads and leaves the code unconsumed on failed attempts', async () => {
     const db = makeD1();
     const env = makeEnv(db);
-    installTurnstileMock();
+    const { calls } = installTurnstileMock();
     const reg = await register(env);
     const code = reg.json.recoveryCodes[0] as string;
-    const badTurnstile = await recover(env, {
-      username: 'alice_01',
-      recoveryCode: code,
-      newPassword: 'brand new password',
-      turnstileToken: 'bad-token',
-    });
-    expect(badTurnstile.status).toBe(403);
-    expect(badTurnstile.json.error).toBe('turnstile_failed');
     const badPayload = await recover(env, { username: 'alice_01', recoveryCode: '', newPassword: 'short' });
     expect(badPayload.status).toBe(400);
     expect(badPayload.json.error).toBe('invalid_request');
     expect(badPayload.json.fieldErrors.recoveryCode).toBeTruthy();
     expect(badPayload.json.fieldErrors.newPassword).toBeTruthy();
+    expect(calls).toHaveLength(0);
+    // No Turnstile token and TURNSTILE_SECRET unset still works; the code was not consumed yet.
     const unset = await handleRequest(
       jsonReq('/v1/auth/recover', 'POST', {
         username: 'alice_01',
         recoveryCode: code,
         newPassword: 'brand new password',
-        turnstileToken: 'valid-token',
       }),
       makeEnv(db, { TURNSTILE_SECRET: undefined }),
     );
-    expect(unset.status).toBe(503);
-    // The code was not consumed by any failed attempt.
-    const ok = await recover(env, { username: 'alice_01', recoveryCode: code, newPassword: 'brand new password' });
-    expect(ok.status).toBe(200);
+    expect(unset.status).toBe(200);
+    expect(calls).toHaveLength(0);
   });
 
   it('rate limits recovery by hashed IP before parsing the body', async () => {

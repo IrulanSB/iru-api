@@ -39,7 +39,6 @@ import {
   rowPreview,
   validateSubmissionPayload,
   verifyAdminRequest,
-  verifyTurnstileToken,
   type AtlasContext,
   type SubmissionRow,
 } from './atlas';
@@ -88,7 +87,7 @@ export const REVISION_REVIEWER_MAX_LENGTH = 80;
 /** Retained revision rows per submission; older resolved rows are summarized. */
 export const MAX_RETAINED_REVISIONS = 20;
 export const MAX_REVISION_HISTORY_ENTRIES = 20;
-/** Per-IP and per-user revision rate limits (Turnstile still guards every write). */
+/** Per-IP and per-user revision rate limits (authenticated owner writes; no Turnstile). */
 export const REVISION_RATE_LIMITS = {
   ip10m: { limit: 30, windowSeconds: 600 },
   ipDay: { limit: 120, windowSeconds: 86400 },
@@ -600,7 +599,6 @@ interface PreparedRevisionInput {
     extras: Record<string, unknown>;
   };
   evidenceJson: string | null;
-  turnstileToken: string;
 }
 
 type PrepareRevisionResult =
@@ -651,9 +649,6 @@ function prepareRevisionInput(
     build: body.build,
     meta: metaSource,
   };
-  for (const tokenKey of ['turnstileToken', 'turnstile_token', 'cf-turnstile-response'] as const) {
-    if (body[tokenKey] !== undefined) validatorBody[tokenKey] = body[tokenKey];
-  }
   const validation = validateSubmissionPayload(validatorBody);
   if (!validation.ok) {
     for (const [key, message] of Object.entries(validation.fieldErrors)) {
@@ -712,7 +707,6 @@ function prepareRevisionInput(
         extras: v.meta.extras,
       },
       evidenceJson,
-      turnstileToken: v.turnstileToken,
     },
   };
 }
@@ -728,16 +722,6 @@ export async function handleRevisionCreate(
 
   const live = await loadOwnedSubmission(ctx.db, userId, id);
   if (!live) return revisionError(ctx, 404, 'submission_not_found', 'Submission not found.');
-
-  const turnstileSecret = nonEmptyString(ctx.env.TURNSTILE_SECRET);
-  if (!turnstileSecret) {
-    return revisionError(
-      ctx,
-      503,
-      'turnstile_unavailable',
-      'Revision verification is temporarily unavailable.',
-    );
-  }
 
   const nowMs = Date.now();
   const ip = getClientIp(request);
@@ -802,11 +786,6 @@ export async function handleRevisionCreate(
       'This submission already has an open revision awaiting review.',
       { openRevision: ownerOpenRevisionSummary(openExisting) },
     );
-  }
-
-  const turnstile = await verifyTurnstileToken(turnstileSecret, input.turnstileToken, ip);
-  if (!turnstile.ok) {
-    return revisionError(ctx, 403, 'turnstile_failed', 'Human verification failed. Please try again.');
   }
 
   // Deterministic content filter over every free-text field (same rules as new submissions).

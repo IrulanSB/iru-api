@@ -336,6 +336,31 @@ export interface TurnstileResult {
   errorCodes: string[];
 }
 
+const TURNSTILE_ERROR_CODE_RE = /^[a-z0-9_-]{1,64}$/;
+
+/** Filters siteverify error codes to a small safe allowlist alphabet before returning/logging. */
+export function sanitizeTurnstileErrorCodes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const normalized = item.trim().toLowerCase();
+    if (!TURNSTILE_ERROR_CODE_RE.test(normalized)) continue;
+    if (!out.includes(normalized)) out.push(normalized);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+function logTurnstileFailure(errorCodes: string[]): void {
+  try {
+    // Only sanitized error codes are logged — never the token, secret or raw response.
+    console.error('[iru-api] turnstile siteverify failed', { errorCodes });
+  } catch {
+    // Logging must never break verification.
+  }
+}
+
 export async function verifyTurnstileToken(
   secret: string,
   token: string,
@@ -359,23 +384,30 @@ export async function verifyTurnstileToken(
       },
       body: form.toString(),
     });
-    if (!response.ok) return { ok: false, errorCodes: [`http_${response.status}`] };
+    if (!response.ok) {
+      const errorCodes = [`http_${response.status}`];
+      logTurnstileFailure(errorCodes);
+      return { ok: false, errorCodes };
+    }
     let data: unknown;
     try {
       data = await response.json();
     } catch {
-      return { ok: false, errorCodes: ['invalid-response'] };
+      const errorCodes = ['invalid-response'];
+      logTurnstileFailure(errorCodes);
+      return { ok: false, errorCodes };
     }
     if (!isRecord(data) || data.success !== true) {
       const rawCodes = isRecord(data) ? data['error-codes'] : undefined;
-      const errorCodes = Array.isArray(rawCodes)
-        ? rawCodes.filter((item): item is string => typeof item === 'string').slice(0, 10)
-        : [];
+      const errorCodes = sanitizeTurnstileErrorCodes(rawCodes);
+      logTurnstileFailure(errorCodes);
       return { ok: false, errorCodes };
     }
     return { ok: true, errorCodes: [] };
   } catch {
-    return { ok: false, errorCodes: ['network_error'] };
+    const errorCodes = ['network_error'];
+    logTurnstileFailure(errorCodes);
+    return { ok: false, errorCodes };
   }
 }
 
