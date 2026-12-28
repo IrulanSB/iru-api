@@ -114,6 +114,9 @@ export interface SubmissionRow {
   approved_at: string | null;
   created_at: string;
   updated_at: string;
+  // Added by migration 0003 (optional so 0001-only test databases still type-check).
+  owner_user_id?: string | null;
+  meta_json?: string;
 }
 
 type VoteValue = 'up' | 'down';
@@ -558,7 +561,7 @@ export function rateLimitedResponse(retryAfter: number, corsOrigin: string | nul
 // Submission payload validation
 // ---------------------------------------------------------------------------
 
-const OPTIONAL_TEXT_KEYS = [
+export const OPTIONAL_TEXT_KEYS = [
   'turnOrder',
   'macros',
   'statPriorities',
@@ -572,7 +575,7 @@ const OPTIONAL_TEXT_KEYS = [
   'changelog',
 ] as const;
 
-const META_ALLOWED_KEYS = new Set<string>([
+export const META_ALLOWED_KEYS = new Set<string>([
   'title',
   'credit',
   'era',
@@ -942,7 +945,7 @@ export function validateSubmissionPayload(body: Record<string, unknown>): Submis
 // Row parsing + public/admin serializers
 // ---------------------------------------------------------------------------
 
-function parseJsonValue<T>(raw: unknown, fallback: T): T {
+export function parseJsonValue<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw.trim()) return fallback;
   try {
     return JSON.parse(raw) as T;
@@ -951,30 +954,41 @@ function parseJsonValue<T>(raw: unknown, fallback: T): T {
   }
 }
 
-function parseExtras(row: SubmissionRow): Record<string, unknown> {
+export function parseExtras(row: { extras_json: string }): Record<string, unknown> {
   const parsed = parseJsonValue<unknown>(row.extras_json, {});
   return isRecord(parsed) ? parsed : {};
 }
 
-function parseTags(row: SubmissionRow): string[] {
+export function parseTags(row: { tags_json: string }): string[] {
   const parsed = parseJsonValue<unknown>(row.tags_json, []);
   if (!Array.isArray(parsed)) return [];
   return parsed.filter((item): item is string => typeof item === 'string');
 }
 
-function parseReasonCodes(row: SubmissionRow): string[] {
+export function parseReasonCodes(row: { filter_reason_codes: string }): string[] {
   const parsed = parseJsonValue<unknown>(row.filter_reason_codes, []);
   if (!Array.isArray(parsed)) return [];
   return parsed.filter((item): item is string => typeof item === 'string');
 }
 
-function parseRevisionHistory(row: SubmissionRow): Record<string, unknown>[] {
+export function parseRevisionHistory(row: { revision_history_json: string }): Record<string, unknown>[] {
   const parsed = parseJsonValue<unknown>(row.revision_history_json, []);
   if (!Array.isArray(parsed)) return [];
   return parsed.filter((item): item is Record<string, unknown> => isRecord(item));
 }
 
-function rowMeta(row: SubmissionRow): Record<string, unknown> {
+interface RowMetaSource {
+  title: string;
+  credit: string;
+  era: string;
+  summary: string;
+  strategy: string;
+  extras_json: string;
+  tags_json: string;
+  supersedes?: string | null;
+}
+
+export function rowMeta(row: RowMetaSource): Record<string, unknown> {
   const extras = parseExtras(row);
   const tags = parseTags(row);
   const meta: Record<string, unknown> = {
@@ -1002,7 +1016,20 @@ function rowMeta(row: SubmissionRow): Record<string, unknown> {
   return meta;
 }
 
-function rowPreview(row: SubmissionRow): Record<string, unknown> {
+interface RowPreviewSource {
+  id: string;
+  title: string;
+  credit: string;
+  era: string;
+  summary: string;
+  strategy: string;
+  extras_json: string;
+  tags_json: string;
+  build_json: string;
+  created_at: string;
+}
+
+export function rowPreview(row: RowPreviewSource): Record<string, unknown> {
   const extras = parseExtras(row);
   const build = parseJsonValue<unknown>(row.build_json, null);
   const content: Record<string, unknown> = {
@@ -1148,7 +1175,7 @@ function publicPendingItem(row: SubmissionRow, votes: VoteSummaryEntry): Record<
   return item;
 }
 
-function adminSummaryFromRow(
+export function adminSummaryFromRow(
   row: SubmissionRow,
   votes: VoteSummaryEntry,
 ): Record<string, unknown> {
@@ -1181,7 +1208,7 @@ function adminSummaryFromRow(
   };
 }
 
-function adminDetailFromRow(
+export function adminDetailFromRow(
   row: SubmissionRow,
   votes: VoteSummaryEntry,
 ): Record<string, unknown> {
@@ -1230,11 +1257,11 @@ async function dbBatch(db: D1DatabaseLike, statements: D1PreparedStatementLike[]
   await db.batch(statements);
 }
 
-async function loadSubmissionById(db: D1DatabaseLike, id: string): Promise<SubmissionRow | null> {
+export async function loadSubmissionById(db: D1DatabaseLike, id: string): Promise<SubmissionRow | null> {
   return await dbFirst<SubmissionRow>(db, 'SELECT * FROM submissions WHERE id = ?', id);
 }
 
-async function loadSubmissionByIdOrSlug(
+export async function loadSubmissionByIdOrSlug(
   db: D1DatabaseLike,
   idOrSlug: string,
 ): Promise<SubmissionRow | null> {
@@ -1360,7 +1387,7 @@ async function loadBallotStateForSubmission(
   return result;
 }
 
-async function makeVoteEntriesForRows(
+export async function makeVoteEntriesForRows(
   db: D1DatabaseLike,
   rows: readonly SubmissionRow[],
   capturedAt: string,
@@ -1869,6 +1896,7 @@ export async function handleAtlasApprovedFeed(
 export async function handleAtlasSubmissionCreate(
   request: Request,
   ctx: AtlasContext,
+  ownerUserId: string | null = null,
 ): Promise<Response> {
   const turnstileSecret = nonEmptyString(ctx.env.TURNSTILE_SECRET);
   if (!turnstileSecret) {
@@ -2008,33 +2036,80 @@ export async function handleAtlasSubmissionCreate(
   const buildJson = JSON.stringify(payload.build);
   const historyJson = JSON.stringify(revisionHistory);
   try {
-    await dbRun(
-      ctx.db,
-      `INSERT INTO submissions (
-         id, build_hash, build_json, title, credit, era, summary, strategy,
-         extras_json, tags_json, evidence_json, status, reviewer_note, supersedes,
-         revision_number, revision_history_json, held, filter_reason_codes,
-         slug, reviewer, reviewed_at, approved_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
-      id,
-      buildHash,
-      buildJson,
-      payload.meta.title,
-      payload.meta.credit,
-      payload.meta.era,
-      payload.meta.summary,
-      payload.meta.strategy,
-      extrasJson,
-      tagsJson,
-      status,
-      payload.meta.supersedes,
-      revisionNumber,
-      historyJson,
-      held ? 1 : 0,
-      JSON.stringify(reasonCodes),
-      nowIso,
-      nowIso,
-    );
+    if (ownerUserId) {
+      // Owned submission (validated bearer session): migration 0003 columns.
+      const metaJson = JSON.stringify(
+        rowMeta({
+          title: payload.meta.title,
+          credit: payload.meta.credit,
+          era: payload.meta.era,
+          summary: payload.meta.summary,
+          strategy: payload.meta.strategy,
+          extras_json: extrasJson,
+          tags_json: tagsJson,
+          supersedes: payload.meta.supersedes,
+        }),
+      );
+      await dbRun(
+        ctx.db,
+        `INSERT INTO submissions (
+           id, build_hash, build_json, title, credit, era, summary, strategy,
+           extras_json, tags_json, evidence_json, status, reviewer_note, supersedes,
+           revision_number, revision_history_json, held, filter_reason_codes,
+           slug, reviewer, reviewed_at, approved_at, created_at, updated_at,
+           owner_user_id, meta_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+        id,
+        buildHash,
+        buildJson,
+        payload.meta.title,
+        payload.meta.credit,
+        payload.meta.era,
+        payload.meta.summary,
+        payload.meta.strategy,
+        extrasJson,
+        tagsJson,
+        status,
+        payload.meta.supersedes,
+        revisionNumber,
+        historyJson,
+        held ? 1 : 0,
+        JSON.stringify(reasonCodes),
+        nowIso,
+        nowIso,
+        ownerUserId,
+        metaJson,
+      );
+    } else {
+      // Guest/anonymous submission: original 0001-compatible INSERT (owner stays NULL).
+      await dbRun(
+        ctx.db,
+        `INSERT INTO submissions (
+           id, build_hash, build_json, title, credit, era, summary, strategy,
+           extras_json, tags_json, evidence_json, status, reviewer_note, supersedes,
+           revision_number, revision_history_json, held, filter_reason_codes,
+           slug, reviewer, reviewed_at, approved_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
+        id,
+        buildHash,
+        buildJson,
+        payload.meta.title,
+        payload.meta.credit,
+        payload.meta.era,
+        payload.meta.summary,
+        payload.meta.strategy,
+        extrasJson,
+        tagsJson,
+        status,
+        payload.meta.supersedes,
+        revisionNumber,
+        historyJson,
+        held ? 1 : 0,
+        JSON.stringify(reasonCodes),
+        nowIso,
+        nowIso,
+      );
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/unique|constraint/i.test(message)) {
@@ -3004,6 +3079,37 @@ async function uniqueGeneratedSlug(
   return `${base.slice(0, 56).replace(/-+$/g, '')}-${randomHex(3)}`;
 }
 
+/**
+ * Generates the published slug for a submission that has no slug yet when it is
+ * approved (shared by admin PATCH and in-place revision approval). Reuses the
+ * superseded submission's slug when free, otherwise derives a unique slug from
+ * the title + extras (specName prefix).
+ */
+export async function resolveGeneratedApprovalSlug(
+  db: D1DatabaseLike,
+  existing: SubmissionRow,
+  titleForSlug: string,
+  extras: Record<string, unknown> = parseExtras(existing),
+): Promise<string> {
+  const excludeIds = [existing.id];
+  let reused: string | null = null;
+  const supersedesRef =
+    typeof existing.supersedes === 'string' && existing.supersedes.trim()
+      ? existing.supersedes.trim()
+      : null;
+  if (supersedesRef) {
+    const target = await loadSubmissionByIdOrSlug(db, supersedesRef);
+    if (target && target.id !== existing.id && typeof target.slug === 'string' && target.slug) {
+      excludeIds.push(target.id);
+      // Keep the published URL stable across revisions when the old slug is free for reuse.
+      if (!(await slugOwnedByOther(db, target.slug, excludeIds))) reused = target.slug;
+    }
+  }
+  if (reused) return reused;
+  const base = generateSubmissionSlug(titleForSlug, extras);
+  return await uniqueGeneratedSlug(db, base, excludeIds);
+}
+
 async function handleAdminPatch(
   request: Request,
   ctx: AtlasContext,
@@ -3062,27 +3168,8 @@ async function handleAdminPatch(
     if (typeof currentSlug === 'string' && currentSlug) {
       if ('slug' in updates) updates.slug = currentSlug;
     } else {
-      const excludeIds = [existing.id];
-      let reused: string | null = null;
-      const supersedesRef =
-        typeof existing.supersedes === 'string' && existing.supersedes.trim()
-          ? existing.supersedes.trim()
-          : null;
-      if (supersedesRef) {
-        const target = await loadSubmissionByIdOrSlug(ctx.db, supersedesRef);
-        if (target && target.id !== existing.id && typeof target.slug === 'string' && target.slug) {
-          excludeIds.push(target.id);
-          // Keep the published URL stable across revisions when the old slug is free for reuse.
-          if (!(await slugOwnedByOther(ctx.db, target.slug, excludeIds))) reused = target.slug;
-        }
-      }
-      if (reused) {
-        updates.slug = reused;
-      } else {
-        const titleForSlug = typeof updates.title === 'string' ? updates.title : existing.title;
-        const base = generateSubmissionSlug(titleForSlug, parseExtras(existing));
-        updates.slug = await uniqueGeneratedSlug(ctx.db, base, excludeIds);
-      }
+      const titleForSlug = typeof updates.title === 'string' ? updates.title : existing.title;
+      updates.slug = await resolveGeneratedApprovalSlug(ctx.db, existing, titleForSlug);
     }
   }
 
@@ -3441,6 +3528,8 @@ export function atlasEndpointIndex(): Record<string, unknown> {
     atlasVoteSummary: '/v1/atlas/votes?ids={id1},{id2}',
     atlasVoteSummarySingle: '/v1/atlas/submissions/{id}/votes',
     atlasAdmin: '/v1/admin/*',
+    atlasAdminRevisionQueue: 'GET /v1/admin/revision-queue',
+    atlasAdminRevision: 'GET|PATCH /v1/admin/revisions/{id}',
   };
 }
 

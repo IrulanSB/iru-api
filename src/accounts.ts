@@ -994,5 +994,8 @@ export function accountEndpointIndex(): Record<string, unknown> {
     myBuilds: 'GET /v1/me/builds?since=',
     myBuild: 'GET|PUT|DELETE /v1/me/builds/{id}',
     myBuildsImport: 'POST /v1/me/builds/import',
+    mySubmissions: 'GET /v1/me/submissions',
+    mySubmission: 'GET /v1/me/submissions/{id}',
+    mySubmissionRevisions: 'POST /v1/me/submissions/{id}/revisions',
   };
 }

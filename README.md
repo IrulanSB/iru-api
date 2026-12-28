@@ -10,7 +10,7 @@ It serves:
 - **Generic reusable GitHub repo feeds** — allowlisted repositories can read bounded releases, roadmap/feature voting issues, and single issue details.
 - **Hourly cache warm-up** — Cron Trigger pre-populates the KV cache documents used by the pages above.
 
-No GitHub Actions/CI, no paid services, no custom domain, no cookies. Optional username accounts + cloud builds (Workstream D Phase 1, bearer tokens only) are documented below; guests keep anonymous submissions. The Worker is deployed manually by the repo owner (`npx wrangler deploy`) on `*.workers.dev`.
+No GitHub Actions/CI, no paid services, no custom domain, no cookies. Optional username accounts + cloud builds (Workstream D Phase 1) and owned submissions + admin-reviewed edit revisions (Workstream D Phase 2, bearer tokens only) are documented below; guests keep anonymous submissions. The Worker is deployed manually by the repo owner (`npx wrangler deploy`) on `*.workers.dev`.
 
 ---
 
@@ -67,7 +67,7 @@ When neither `IRU_API_URL` nor `--api-url` is set, the queue/publisher keep thei
 
 ## Workstream D Phase 1 — accounts + cloud builds (D1, bearer sessions)
 
-Phase 1 adds optional username accounts and per-user cloud builds alongside anonymous submissions (guests keep anonymous submissions; **submission ownership/editing is Phase 2 and is not implemented yet**). The schema/API stay forward-compatible: future migrations can add `submissions.user_id` referencing `users.id` plus revision endpoints without changing these contracts. Share codes and local device builds remain unchanged — cloud builds are additive.
+Phase 1 adds optional username accounts and per-user cloud builds alongside anonymous submissions (submission ownership, owner edit revisions and admin review are added by Phase 2 below and are additive/forward-compatible). Share codes and local device builds remain unchanged — cloud builds are additive.
 
 **No cookies are used or set.** GitHub Pages (`irulansb.github.io`) and `*.workers.dev` are cross-site, so every authenticated request sends `Authorization: Bearer <token>`; the Worker never relies on cookies. All auth/`/v1/me` responses are `Cache-Control: no-store` with the existing CORS allowlist (`ALLOWED_ORIGIN`; a non-wildcard allowlist echoes a matching `Origin` + `Vary: Origin`; preflight allows `GET, POST, PUT, PATCH, DELETE, OPTIONS` and `Content-Type, Accept, Authorization, X-Admin-Token, X-Ballot-Token`).
 
@@ -148,7 +148,74 @@ Common error body shape: `{ "ok": false, "error": "<code>", "message": "<human r
 - **Constant-time comparisons:** password hash verification and recovery-code hash matching use constant-time XOR comparison; unknown-user logins still perform a dummy PBKDF2 derivation.
 - **Ownership:** all `user_builds` reads/writes/deletes are parameterized and scoped by `user_id` from the session; cross-user ids return `404`.
 - **Concurrency:** conditional `UPDATE ... WHERE version = ?`, `INSERT OR IGNORE ... SELECT ... WHERE <quota>`, conditional tombstone update and optimistic recovery-code consumption prevent lost updates, duplicate redemption and quota races; rejected writers receive `409` with the server copy (`401` for recovery races).
-- **Forward compatibility (Phase 2):** no submission ownership/revision flow is built in Phase 1; future migrations can add ownership columns on `submissions` referencing `users.id` and reuse session authentication.
+- **Forward compatibility (Phase 2):** migration `0003_submission_edits.sql` adds `submissions.owner_user_id` plus `submission_revisions` and reuses session authentication; see the Phase 2 section below for the ownership/revision contract.
+
+---
+
+## Workstream D Phase 2 — owned submissions + admin-reviewed edit revisions (D1)
+
+Phase 2 lets logged-in users own their submissions and propose edit revisions that an admin reviews before they go live; guests can still submit anonymously. Locked behavior:
+
+- Guest submissions (`POST /v1/atlas/submissions` without `Authorization`) remain anonymous (`owner_user_id NULL`) and can never be edited later.
+- Logged-in submissions are owned by the session user; **pending/in-review revisions never change the live approved build/feed**.
+- Admin approves/declines/requests changes in the Owner console; **approved edits replace the live build IN PLACE** keeping the same `id`, `slug`, `created_at` and votes/reactions (the existing public URL stays valid). Never-approved original submissions become `approved`/published normally when a revision is approved.
+- Content filter, structural validation, Turnstile and per-IP/user rate limits apply to every revision; approved updates invalidate the public list caches immediately.
+
+### Migration (`migrations/0003_submission_edits.sql`)
+
+Additive migration ordered after `0001_init.sql` + `0002_accounts.sql` (existing tables/rows keep their data). New tables/indexes use `IF NOT EXISTS`; SQLite has no `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so the two `ALTER TABLE submissions` statements are one-shot and rely on Wrangler/D1's `d1_migrations` tracking. Do not edit 0001/0002 and do not re-run raw SQL manually.
+
+```bash
+# Local development database (safe, local only):
+npx wrangler d1 migrations apply ATLAS_DB --local
+# Remote D1 (manual owner action; NOT run by tests/agents):
+npx wrangler d1 migrations apply ATLAS_DB --remote
+```
+
+Schema additions:
+
+- **`submissions`**: `owner_user_id TEXT NULL` (`usr_...`, NULL for anonymous/legacy rows; indexed by `idx_submissions_owner_user_id`) and `meta_json TEXT NOT NULL DEFAULT '{}'` (normalized meta snapshot copied from an approved revision). Public endpoints never include owner fields.
+- **`submission_revisions`**: `id TEXT PRIMARY KEY` (`rev_` + 20 hex), `submission_id TEXT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE`, `revision_number INTEGER NOT NULL`, content columns `build_json`, `title`, `credit`, `era`, `summary`, `strategy`, `extras_json`, `tags_json`, `evidence_json`, `meta_json`, `build_hash`, `status` (`pending`/`in_review`/`needs_changes`/`approved`/`declined`/`superseded`), `held INTEGER 0|1`, `filter_reason_codes`, `reviewer_note`, `reviewer`, `reviewed_at`, `approved_at`, `created_by_user_id`, `created_at`, `updated_at`; `UNIQUE (submission_id, revision_number)`.
+- Indexes: `idx_submission_revisions_submission(submission_id)`, `idx_submission_revisions_status_created(status, created_at)`, and partial unique index `idx_submission_revisions_one_open ON submission_revisions(submission_id) WHERE status IN ('pending', 'in_review')` enforcing **at most one open revision per submission** (the app checks too and returns `409 open_revision_exists`).
+- Retention: at most 20 revision rows are kept per submission; when an approval prunes older rows (and for the replaced live version), compact summaries are appended to `submissions.revision_history_json` (last 20 entries kept).
+
+### Public submission create with optional bearer
+
+`POST /v1/atlas/submissions` is unchanged for guests (Turnstile, hashed-IP D1 rate limits, structural validation incl. `specializationId: null`, 160 KiB body cap, content filter, duplicate `build_hash` → `409 duplicate_submission`). It now accepts an optional `Authorization: Bearer <session>` header:
+
+- Valid session → row stored with `owner_user_id = user.id`.
+- No `Authorization` header → guest submission, `owner_user_id NULL` (existing behavior).
+- Invalid/expired/revoked bearer (or malformed `Authorization`) → `401 { ok:false, error:"invalid_session" }`; nothing is stored anonymously. Disabled account → `403 account_disabled`.
+- Public create/detail/feed responses never expose `owner_user_id`/`ownerUserId`.
+
+### Owner endpoints (`/v1/me/submissions*`)
+
+All require a valid bearer session (`401 unauthorized`/`invalid_session`, `403 account_disabled`), return `Cache-Control: no-store`, scope every query by `owner_user_id = session.user.id`, and return `404 submission_not_found` for missing/guest/other-user ids (never `403`, so existence is not leaked). D1 unbound → `503 database_unavailable`.
+
+| Method | Path | Body / query | Success response | Errors / notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/me/submissions?limit=&offset=` | optional paging (`limit` default 50, 1–200; `offset` 0–100000) | `200 { ok:true, submissions:[{ id, title, status, slug, reviewerNote, approvedAt, createdAt, updatedAt, revisionNumber, openRevision:{ id, status, revisionNumber, createdAt, updatedAt, reviewerNote }|null, latestRevision:{ id, status, revisionNumber, title, createdAt, updatedAt, reviewerNote, reviewedAt, approvedAt }|null }], count, hasMore, limit, offset }` | Ordered `updated_at DESC, id DESC`; `openRevision` is the pending/in_review revision (if any); `latestRevision` is the highest-numbered revision row. `400 invalid_limit`/`invalid_offset`. |
+| `GET` | `/v1/me/submissions/{id}` | none | `200 { ok:true, submission:{ live row fields incl. build, meta, extras, tags, evidence, reviewerNote/reviewer/reviewedAt/approvedAt, revisionNumber, revisionHistory, openRevision }, revisions:[{ id, submissionId, revisionNumber, status, title, credit, era, summary, strategy, tags, extras, meta, build, evidence, reviewerNote, reviewer, reviewedAt, approvedAt, createdAt, updatedAt }] }` | Revisions ordered newest first; includes full build content + reviewer notes so the UI can edit. Missing/other-user/guest → `404`. |
+| `POST` | `/v1/me/submissions/{id}/revisions` | `{ build, title?, credit?, era?, summary?, strategy?, extras?, tags?, evidence?, turnstileToken }` (token aliases `turnstile_token`/`cf-turnstile-response`) | `201 { ok:true, revision:{ id, submissionId, revisionNumber, status, title, credit, era, summary, strategy, tags, extras, meta, build, evidence, reviewerNote, reviewer, reviewedAt, approvedAt, createdAt, updatedAt } }` | Body cap 176 KiB (`413 payload_too_large`); build ≤131072 bytes via the reused submission validator (`400 invalid_revision` + `fieldErrors`; malformed JSON → `400 invalid_json`). Omitted metadata fields fall back to the live row; `extras` may only contain the normal optional meta keys (unknown key → `fieldErrors["extras.<key>"]`), `evidence` is an object ≤8192 bytes or null (omitted preserves live evidence). `TURNSTILE_SECRET` unset → `503 turnstile_unavailable`; Turnstile failure → `403 turnstile_failed`. Rate limits (D1, hashed IP + user id): 30 / 10 min and 120 / day per IP **and** per user → `429` + `Retry-After`. Content filter reruns over all free text: severe → `422 content_rejected` (generic, nothing stored); suspicious → revision created as `in_review` with `held=1` + reason codes stored (admin-only); clean → `pending`. `revision_number = max(submissions.revision_number, existing max) + 1`. At most one open revision: second attempt → `409 open_revision_exists` (with `openRevision`). Allowed for owned submissions in any status. **Never modifies the `submissions` row or public feeds/caches.** |
+| `POST` | `/v1/me/submissions/{id}/revisions` (config/limits) | — | — | `404 submission_not_found` for non-owner/guest; `401`/`403` auth; `405` wrong method. |
+
+### Admin revision endpoints (`/v1/admin/revision-queue`, `/v1/admin/revisions/{id}`)
+
+Same admin middleware as `/v1/admin/*` (`Authorization: Bearer <ADMIN_TOKEN>` or `X-Admin-Token`, constant-time compare, `503 admin_unavailable` when unset, failed-auth rate limit 20 / 15 min per IP, `WWW-Authenticate: Bearer` on 401, `Cache-Control: no-store` on every response). Existing `/v1/admin/queue`, `/v1/admin/submissions*`, `/v1/admin/stats`, `/v1/admin/rebuild-cache` endpoints are unchanged.
+
+| Method | Path | Body / query | Success response | Errors / notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/v1/admin/revision-queue?limit=&offset=` | optional paging (`limit` default 50, 1–200; `offset` 0–100000) | `200 { ok:true, generatedAt, counts:{ pending, in_review, review, approved, needs_changes, declined, superseded, held, all }, revisions:[ revision summary + preview + submission summary ], count, limit, offset }` | Open revisions only (`status IN ('pending','in_review')`), newest first (`created_at DESC, id DESC`). `counts.review = pending + in_review`; `counts.held` counts open held revisions. Each item includes `id, submissionId, revisionNumber, status, held, filterReasonCodes, buildHash, title, credit, era, summary, strategy, tags, extras, meta, preview, reviewerNote, reviewer, reviewedAt, approvedAt, createdAt, updatedAt, createdByUserId` and `submission` (admin submission summary with votes/preview, or null if missing). `400 invalid_limit`/`invalid_offset`; `405`. |
+| `GET` | `/v1/admin/revisions/{id}` | none | `200 { ok:true, generatedAt, revision:{ …summary + build + evidence }, submission:<admin detail of live row incl. build/preview/votes>, revisionHistory:[…], revisions:[all revision summaries for that submission] }` | Full revision build/meta/fields + live submission row for client-side diff + history. `404 revision_not_found`/`submission_not_found`. |
+| `PATCH` | `/v1/admin/revisions/{id}` | `{ status:"approved"\|"needs_changes"\|"declined", note?, reviewer? }` (`note` aliases `reviewer_note`/`reviewerNote`; body ≤64 KiB) | `200 { ok:true, published:boolean, revision:<full updated revision>, submission?:<admin detail> }` | `approved`: verifies the revision is still open, re-runs structural validation (`422 invalid_revision` + `fieldErrors` if corrupted), recomputes `build_hash` and rejects collisions with any other live submission (`409 duplicate_build_hash`; the same submission's own hash is ignored), then applies in **one D1 batch** guarded by `WHERE status IN ('pending','in_review')`: copies `build_json/build_hash/title/credit/era/summary/strategy/extras_json/tags_json/evidence_json/meta_json` into the existing `submissions` row, sets `status='approved'`, `held=0`, `filter_reason_codes='[]'`, `approved_at`/`reviewed_at`, `reviewer`, `reviewer_note` (`note` when provided; otherwise preserved for already-approved rows and cleared for first-time approvals), bumps `revision_number = revision.revision_number`, updates `revision_history_json` (summarizes replaced live revision + pruned rows, capped at 20), keeps `id`/`slug`/`created_at`/votes/reactions; generates a normal unique slug only when a never-approved submission had no slug. Marks the revision `approved` with `approved_at`, supersedes any other open revisions, and invalidates pending + approved list caches (D1 `cache_meta` version bump + best-effort KV delete). `needs_changes`/`declined`: updates only the revision `status`, `reviewer_note`, `reviewer`, `reviewed_at`, `updated_at` — live submission row, public feeds and caches stay untouched; owner sees the note and may submit a fresh revision. Conditional updates guard concurrent decisions: exactly one wins, others get `409 revision_not_open` (with current `status`). Other errors: `400 invalid_patch` + `fieldErrors`, `404`, `401`, `429`, `503`. |
+
+### Phase 2 security/consistency notes
+
+- **Ownership hidden:** public endpoints never expose owner fields; owner endpoints return `404` for missing, guest or other-user submissions.
+- **No premature publish:** pending/in-review/needs_changes/declined revisions live only in `submission_revisions`; public approved/pending feeds and detail read only `submissions`, and caches are invalidated only on approval (or existing submission mutations).
+- **In-place identity:** approval updates the existing row in a guarded batch so the public URL (`slug`), submission `id` and vote/reaction rows stay valid; `submission_revisions` keeps history bounded with archived summaries.
+- **Input defenses:** every revision passes Turnstile, per-IP/user rate limits, structural validation (build ≤131072 bytes, body ≤176 KiB), duplicate-hash check at approval, and the deterministic content filter; `superseded`/`pending`/`in_review` cannot be set through the admin decision endpoint.
+- **No new secrets/bindings:** reuses `ATLAS_DB`, `IRU_KV`, `TURNSTILE_SECRET`, `ADMIN_TOKEN`; no cookies; raw IPs/user ids are only stored hashed in rate-limit keys.
 
 ---
 
@@ -208,18 +275,21 @@ Static sites on GitHub Pages (no server, no secrets)
 | `wrangler.toml` | Worker name `iru-api`, KV binding `IRU_KV`, D1 binding `ATLAS_DB` (`iru-api-atlas`), `[vars]` incl. public `TURNSTILE_SITE_KEY`, hourly cron `17 * * * *`, secret notes |
 | `migrations/0001_init.sql` | D1 schema: `submissions` (unique `build_hash`, status/reviewer note/revision/hold + reason codes), `votes`, `reactions`, `rate_limits`, `cache_meta` |
 | `migrations/0002_accounts.sql` | Additive Phase 1 D1 schema: `users` (unique NOCASE `username`, PBKDF2 hash/salt/iterations, recovery-code hashes, `disabled`), `sessions` (`token_hash` PK, expiry/revocation/last_seen, user index), `user_builds` (composite `(user_id, id)` PK, JSON payloads, `version`, `size_bytes`, tombstones, `(user_id, updated_at)` index) |
+| `migrations/0003_submission_edits.sql` | Additive Phase 2 D1 schema: `submissions.owner_user_id` + index, `submissions.meta_json`, `submission_revisions` (content snapshot, `status` incl. `superseded`, `held`/reason codes, reviewer fields, `created_by_user_id`, `(submission_id, revision_number)` unique), `(status, created_at)` index and partial unique one-open-revision index |
 | `src/core.ts` | Pure helpers: GitHub headers, reaction normalization, packet extraction + bounded pending preview, query parsing/sanitization, allowlist, cache document validation, release/issue/sharedBuilds/top-voted helpers, CORS/JSON responses (allow methods include `PUT`), `Link` pagination |
-| `src/index.ts` | Worker `fetch` + `scheduled` handlers, legacy GitHub/Pages reads, consolidated KV cache logic, legacy + D1-backed Atlas routes, `/v1/auth/*` + `/v1/me` + `/v1/me/builds*` routes, cron warm-up |
-| `src/atlas.ts` | v4 Atlas backend: submissions (Turnstile + rate limits + validation + duplicate block + deterministic filter), anonymous HMAC ballots/votes/reactions, admin queue/detail/patch/delete/merge/rebuild-cache, D1 read-through KV list cache; exports shared Turnstile/rate-limit/body helpers |
+| `src/index.ts` | Worker `fetch` + `scheduled` handlers, legacy GitHub/Pages reads, consolidated KV cache logic, legacy + D1-backed Atlas routes, `/v1/auth/*` + `/v1/me` + `/v1/me/builds*` routes, Phase 2 `/v1/me/submissions*` + `/v1/admin/revision-queue` + `/v1/admin/revisions/{id}` routes, cron warm-up |
+| `src/atlas.ts` | v4 Atlas backend: submissions (Turnstile + rate limits + validation + duplicate block + deterministic filter), anonymous HMAC ballots/votes/reactions, admin queue/detail/patch/delete/merge/rebuild-cache, D1 read-through KV list cache; exports shared Turnstile/rate-limit/body/serializer/slug helpers |
 | `src/accounts.ts` | Workstream D Phase 1 accounts: PBKDF2 password hashing, 256-bit bearer sessions (SHA-256 token hashes, 30-day expiry), 10 single-use recovery codes, Turnstile + hashed-IP/username rate limits, `/v1/auth/*` + `/v1/me` handlers, build limit constants |
 | `src/builds.ts` | Workstream D Phase 1 cloud builds: user-scoped `/v1/me/builds*` CRUD, optimistic versioning (`409 version_conflict` + server copy), atomic quota guards, tombstones, `since` sync + pagination, idempotent bulk import |
+| `src/revisions.ts` | Workstream D Phase 2 owned submissions + edit revisions: owner list/detail/revision-create handlers, content filter/Turnstile/rate limits/validation reuse, revision serializers, admin revision queue/detail/decision with guarded in-place approval batch, cache invalidation, revision history cap/archiving |
 | `src/filter.ts` + `src/assets/lexicon.json` | Deterministic content-quality filter + bundled LDNOOBW lexicon asset (see `NOTICE.md`); regenerated with `npm run lexicon` (`scripts/fetch-lexicon.mjs`) |
 | `src/core.test.ts` | 54 Vitest unit tests for core helpers (includes ported Siralim Atlas votes worker tests) |
 | `src/index.test.ts` | 56 Vitest endpoint tests with mocked `fetch` + in-memory KV (votes/pending/all legacy endpoints/cron/CORS/errors) |
 | `src/atlas.test.ts` | 23 Vitest D1-backed tests (node:sqlite adapter in `src/test_d1.ts`) covering submissions (including rule-blocked builds stored for review), filter holds/rejects, ballots, admin API, live publish/slug/cache invalidation, public status feeds, auth rate limits, CORS allowlist, rate limits |
 | `src/filter.test.ts` | 13 Vitest filter/normalization/heuristics tests |
 | `src/accounts.test.ts` | 32 Vitest tests for password/recovery/session crypto, registration validation/uniqueness/Turnstile/rate limits, enumeration-safe login, session auth/expiry/revocation, idempotent logout, recovery single-use + concurrent redemption + session revocation, password change, CORS/no-store, DB-unavailable 503s |
-| `src/builds.test.ts` | 18 Vitest tests for cloud-build auth gating, validation/size caps, create/update/delete, version conflicts + concurrent writers, IDOR cross-user isolation, tombstones, `since` sync + 200-item pagination, 50-build and 2 MB quotas, idempotent import + conflict details, end-to-end register→builds (196 tests total across 6 files) |
+| `src/builds.test.ts` | 18 Vitest tests for cloud-build auth gating, validation/size caps, create/update/delete, version conflicts + concurrent writers, IDOR cross-user isolation, tombstones, `since` sync + 200-item pagination, 50-build and 2 MB quotas, idempotent import + conflict details, end-to-end register→builds |
+| `src/revisions.test.ts` | 17 Vitest Phase 2 tests: guest vs owned submissions, invalid bearer 401, owner list/detail isolation + pagination, revision validation/Turnstile/filter holds+rejects/rate limits, 409 open-revision lock + DB partial unique index, pending/needs_changes/declined leaving live feeds/detail untouched, admin auth/no-store, revision queue/detail, in-place approval preserving id/slug/votes + cache invalidation, first-time publish via revision, duplicate hash blocking + own-hash allowance, concurrent double-approve guard, 20-revision retention cap + history archiving (213 tests total across 7 files) |
 | `package.json` + `package-lock.json` | Scripts: `test`, `typecheck`, `dev`, `deploy`, `lexicon`; devDependencies only (TypeScript, Vitest, Wrangler) |
 | `tsconfig.json`, `vitest.config.ts` | Typecheck + test config |
 | `.dev.vars.example` | Copy to `.dev.vars` (gitignored) for local secrets (`GITHUB_TOKEN`, `ADMIN_TOKEN`, `TURNSTILE_SECRET`, `BALLOT_SECRET`, `TURNSTILE_SITE_KEY`) |
@@ -830,7 +900,7 @@ Never put `GITHUB_TOKEN` or other secrets in static apps; the Worker base URL is
 
 ```bash
 npm install
-npm test          # 196 tests across 6 files: 54 core + 56 index + 23 atlas + 13 filter + 32 accounts + 18 builds
+npm test          # 213 tests across 7 files: 54 core + 56 index + 23 atlas + 13 filter + 32 accounts + 18 builds + 17 revisions
 npm run typecheck # tsc --noEmit, zero errors
 npx wrangler deploy --dry-run   # optional: bundles the Worker without uploading
 ```
@@ -842,6 +912,7 @@ Coverage highlights:
 
 - `src/accounts.test.ts` (32 tests): PBKDF2 100k/salt/verify helpers; recovery-code format/uniqueness/hash-only storage/normalization; 256-bit token hashing; username/password validation; registration success (hashed password/recovery codes/session token, no-store), default displayName, field validation, case-insensitive uniqueness, Turnstile 403/503, hashed-IP rate limit, malformed/oversized bodies, 405/404; login success (case-insensitive, no recovery codes), identical generic `invalid_credentials` for wrong password vs unknown username, Turnstile 403/503, payload validation, disabled account 403 for login + live session, per-username and per-IP rate limits; `/v1/me` 401s for missing/malformed/unknown/expired/revoked tokens, profile/usage/limits, idempotent logout, `last_seen_at` throttling; recovery (generic errors, chaotic-case code, fresh codes, auto-login, old session revocation, old password/codes invalid, replay + concurrent single-use race, Turnstile/validation failures don't consume codes, IP rate limit); password change (other sessions revoked, current kept, wrong/weak/same validation, rate limit); CORS allowlist + `Vary: Origin` + no-store; 503 without D1 and endpoint index.
 - `src/builds.test.ts` (18 tests): auth gating (missing/unknown/expired/revoked sessions) on every build endpoint; create 201/normalized title/default meta/usage; id/title/build/meta/baseVersion/malformed JSON/body-cap validation; exact 131072-byte build and 16384-byte meta boundaries; update with `baseVersion`, 409 `version_conflict` + server copy on create-over-existing/stale/missing; concurrent PUT race (one 200, one 409 with winner copy) and concurrent create race; IDOR isolation across two users (404 read/update/delete, independent same-id rows); tombstones (version+1, payload cleared, quota freed, idempotent repeat + stale retry, baseVersion conflict, no resurrection via PUT, query/body baseVersion); `since` ISO/ms cursors, tombstones in delta, future cursor, invalid cursors, 200-item pagination with `hasMore`/`nextSince`; 50-build quota + delete frees slot; 2 MB quota on create and update + delete frees bytes; import idempotency (exists/deleted/duplicate_id reasons + server copies, no overwrite), per-item validation/itemErrors, 2 MB total rejection, 49+2 quota pre-check; register→builds→login multi-device→logout integration; 405/Allow/CORS preflight/no-store.
+- `src/revisions.test.ts` (17 tests): guest submissions 201 with NULL owner + random-user revise 404 IDOR; owned submission via bearer + no owner leak publicly; invalid/expired/malformed bearer 401 `invalid_session` with nothing stored; duplicate `build_hash` 409 unchanged; owner list/detail isolation, pagination bounds and D1-unavailable 503s; revision validation/build-size/body-cap/malformed JSON, Turnstile 403/503, filter severe 422 vs suspicious held `in_review` + reason codes, `specializationId: null`, metadata fallback/extras/tags/evidence, 409 open revision lock + DB partial unique index, per-IP/user rate limits with hashed keys; pending/needs_changes/declined revisions leaving approved feed/detail identical and caches untouched, owner note visibility + resubmission; admin revision queue/detail auth + no-store; in-place approval keeping id/slug/created_at/votes with revision_number bump, meta_json copy, history summary, cache invalidation and fresh feed/detail; first-time publish via revision slug generation; duplicate hash vs another live submission 409 `duplicate_build_hash` + own-hash allowed; concurrent double-approve [200,409] guard; 20-revision retention cap with archived summaries in `revision_history_json`.
 
 There are no tests that hit the network or deploy the Worker; D1 migrations are exercised only against the in-memory `node:sqlite` adapter.
 
@@ -870,6 +941,6 @@ There are no tests that hit the network or deploy the Worker; D1 migrations are 
 
 ## Verification summary
 
-- `npm test`: **196 passing** across 6 files (54 core + 56 index + 23 atlas + 13 filter + 32 accounts + 18 builds).
+- `npm test`: **213 passing** across 7 files (54 core + 56 index + 23 atlas + 13 filter + 32 accounts + 18 builds + 17 revisions).
 - `npm run typecheck`: clean (`tsc --noEmit`, zero errors).
-- Phase 1 migration `migrations/0002_accounts.sql` is additive and was **not** applied to remote D1; the Worker was **not** deployed, and no live API calls were made. Remote migration + deploy remain manual owner steps (see Deploy guide step 5).
+- Phase 1 migration `migrations/0002_accounts.sql` and Phase 2 migration `migrations/0003_submission_edits.sql` are additive and were **not** applied to remote D1; the Worker was **not** deployed, and no live API calls were made. Remote migration + deploy remain manual owner steps (see Deploy guide step 5).

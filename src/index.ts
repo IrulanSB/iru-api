@@ -23,6 +23,8 @@
 
 import {
   accountEndpointIndex,
+  authFailureResponse,
+  authenticateRequest,
   handleAuthLogin,
   handleAuthLogout,
   handleAuthPassword,
@@ -52,6 +54,12 @@ import {
   handleAtlasVoteSummary,
   type AtlasContext,
 } from './atlas';
+import {
+  handleAdminRevisions,
+  handleOwnSubmissionDetail,
+  handleOwnSubmissionList,
+  handleRevisionCreate,
+} from './revisions';
 import {
   ATLAS_PENDING_KEY,
   ATLAS_VOTES_KEY,
@@ -1810,7 +1818,22 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
             { status: 503, corsOrigin },
           );
         }
-        return handleAtlasSubmissionCreate(request, atlasContext);
+        // Optional bearer session: valid session => owned submission; no
+        // Authorization header => anonymous guest submission; invalid/expired
+        // bearer => 401 invalid_session (never silently stored as anonymous).
+        let ownerUserId: string | null = null;
+        if (request.headers.has('authorization')) {
+          const auth = await authenticateRequest(request, atlasContext.db);
+          if (!auth.ok) {
+            if (auth.status === 403) return authFailureResponse(auth, corsOrigin);
+            return jsonResponse(
+              { ok: false, error: 'invalid_session', message: 'Session is invalid or expired.' },
+              { status: 401, corsOrigin, cacheControl: 'no-store' },
+            );
+          }
+          ownerUserId = auth.session.user.id;
+        }
+        return handleAtlasSubmissionCreate(request, atlasContext, ownerUserId);
       }
       if (request.method === 'GET') {
         if (!atlasContext) {
@@ -1920,6 +1943,22 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return handleAtlasVotesByIds(request, atlasContext);
     }
 
+    // Workstream D Phase 2: admin revision review endpoints (same admin token
+    // middleware/auth limits as /v1/admin/*; handled before the legacy block).
+    if (path === '/v1/admin/revision-queue' || /^\/v1\/admin\/revisions\/[^/]+$/.test(path)) {
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Admin storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAdminRevisions(request, atlasContext, path);
+    }
+
     if (path === '/v1/admin' || path.startsWith('/v1/admin/')) {
       if (!atlasContext) {
         return jsonResponse(
@@ -2021,6 +2060,78 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         );
       }
       return handleBuildImport(request, accountsContext);
+    }
+
+    // Workstream D Phase 2: owner submission list/detail + edit revisions
+    if (path === '/v1/me/submissions') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleOwnSubmissionList(request, accountsContext, url);
+    }
+
+    const mySubmissionRevisionMatch = /^\/v1\/me\/submissions\/([^/]+)\/revisions$/.exec(path);
+    if (mySubmissionRevisionMatch) {
+      const decodedSubmissionId = decodeSegment(mySubmissionRevisionMatch[1]);
+      if (!decodedSubmissionId || decodedSubmissionId.length > 120) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Submission id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (request.method !== 'POST') {
+        return methodNotAllowed(
+          'POST, OPTIONS',
+          'Only POST and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleRevisionCreate(request, accountsContext, decodedSubmissionId);
+    }
+
+    const mySubmissionMatch = /^\/v1\/me\/submissions\/([^/]+)$/.exec(path);
+    if (mySubmissionMatch) {
+      const decodedSubmissionId = decodeSegment(mySubmissionMatch[1]);
+      if (!decodedSubmissionId || decodedSubmissionId.length > 120) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Submission id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Submission storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleOwnSubmissionDetail(request, accountsContext, decodedSubmissionId);
     }
 
     const userBuildMatch = /^\/v1\/me\/builds\/([^/]+)$/.exec(path);
