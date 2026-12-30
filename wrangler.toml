@@ -29,18 +29,15 @@ database_name = "iru-api-atlas"
 database_id = "6729e4dc-588f-4a1e-94d7-b3b1b70d70e2"
 migrations_dir = "migrations"
 
-# v4.8 Phase B cloud backup D1 database (2nd of 10 free D1 databases).
+# v4.8 cloud backup D1 database (2nd of 10 free D1 databases).
 # Isolates cloud backup builds/versions/trash from the community ATLAS_DB.
-# Release setup (manual owner action; replace database_id with the id printed
-# by `npx wrangler d1 create iru-api-backups`):
+# Created on the production account for the v4.8.0 release:
 #   npx wrangler d1 create iru-api-backups
 #   npx wrangler d1 migrations apply BACKUP_DB --remote
-# The placeholder id below keeps local tests + `wrangler deploy --dry-run`
-# working without creating the remote database.
 [[d1_databases]]
 binding = "BACKUP_DB"
 database_name = "iru-api-backups"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "a1b17f78-8549-4f83-86ab-5f61ab149d20"
 migrations_dir = "migrations_backup"
 
 [vars]
