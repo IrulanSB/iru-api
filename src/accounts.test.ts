@@ -599,21 +599,45 @@ describe('bearer sessions + GET /v1/me + logout', () => {
     const me = await getMe(env, reg.json.token);
     expect(me.status).toBe(200);
     expect(me.res.headers.get('Cache-Control')).toBe('no-store');
-    expect(me.json).toEqual({
+    expect(me.json).toMatchObject({
       ok: true,
       user: reg.json.user,
-      usage: { buildsCount: 0, bytesUsed: 0, tombstonedCount: 0, totalBuilds: 0 },
-      limits: { ...BUILD_LIMITS },
+      usage: {
+        buildsCount: 0,
+        bytesUsed: 0,
+        versionsCount: 0,
+        versionsBytes: 0,
+        trashCount: 0,
+        trashBytes: 0,
+        tombstoneCount: 0,
+        tombstonedCount: 0,
+        totalBuilds: 0,
+        totalBytes: 0,
+        rows: 0,
+      },
+      limits: {
+        maxActiveBuilds: 150,
+        maxActiveBytes: 4 * 1024 * 1024,
+        maxBuildBytes: 262144,
+        maxMetaBytes: 32768,
+        maxTitleLength: 120,
+        maxImportItems: 50,
+        maxPageSize: 200,
+        maxVersionsPerBuild: 5,
+        versionCoalesceMinutes: 15,
+        trashRetentionDays: 30,
+        maxTotalBytes: 16 * 1024 * 1024,
+        maxHistoryBytes: 8 * 1024 * 1024,
+        maxTrashBytes: 4 * 1024 * 1024,
+        maxTombstones: 500,
+        dailyWriteCredits: 200,
+        dailySyncCalls: 2000,
+      },
+      global: { ok: true, paused: false },
+      daily: { creditsRemaining: 200, syncCallsRemaining: 2000 },
     });
-    expect(me.json.limits).toMatchObject({
-      maxActiveBuilds: 50,
-      maxActiveBytes: 2 * 1024 * 1024,
-      maxBuildBytes: 131072,
-      maxMetaBytes: 16384,
-      maxTitleLength: 120,
-      maxImportItems: 50,
-      maxPageSize: 200,
-    });
+    expect(typeof me.json.global.resetsAt).toBe('string');
+    expect(typeof me.json.daily.resetsAt).toBe('string');
   });
 
   it('logout is idempotent for a bearer token and requires a bearer header', async () => {

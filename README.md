@@ -219,6 +219,88 @@ Same admin middleware as `/v1/admin/*` (`Authorization: Bearer <ADMIN_TOKEN>` or
 
 ---
 
+## v4.8 Phase B — cloud backup upgrade (`BACKUP_DB`: versions, trash, idempotent sync)
+
+Phase B adds automatic cloud backup on a **separate D1 database** `iru-api-backups` (binding `BACKUP_DB`, migrations dir `migrations_backup`, 2nd of the 10 free D1 databases) so backup storage is isolated from the community `ATLAS_DB`. Users/sessions still authenticate against `ATLAS_DB`; all backup data lives in `BACKUP_DB`. Legacy `/v1/me/builds*` endpoints stay response-compatible for already-deployed v4.7 clients but now use `BACKUP_DB` with raised limits, version snapshots and 30-day trash. Existing Phase 1 `ATLAS_DB.user_builds` rows are lazily copied into `BACKUP_DB` the first time a user has no backup rows (best-effort, source rows untouched).
+
+All backup endpoints require a valid bearer session (`401 unauthorized`/`invalid_session`, `403 account_disabled`), return `Cache-Control: no-store`, scope every query by the session `user_id` (another user's build/version/trash id returns `404`, never `403`), and return `503 database_unavailable` when `BACKUP_DB` is unbound.
+
+### Release setup (manual owner action; no agents/tests run these remotely)
+
+`wrangler.toml` ships with a valid-format placeholder `BACKUP_DB` `database_id` (`00000000-0000-0000-0000-000000000000`) so local tests and `npx wrangler deploy --dry-run` work offline.
+
+```bash
+# 1. Create the dedicated backup database (2nd free D1 DB); copy printed database_id.
+npx wrangler d1 create iru-api-backups
+# 2. Replace the placeholder database_id in wrangler.toml [[d1_databases]] binding BACKUP_DB.
+# 3. Apply the backup schema to the new database.
+npx wrangler d1 migrations apply BACKUP_DB --remote
+# 4. Deploy the Worker (ATLAS_DB/0003 must already be applied).
+npx wrangler deploy
+```
+
+Local-only verification can load `migrations_backup/0001_cloud_backup.sql` into the Node sqlite test adapter; do not run remote migrations or deploys for ordinary tests.
+
+### Migration backup schema (`migrations_backup/0001_cloud_backup.sql`)
+
+- **`backup_builds`**: composite PK `(user_id, id)`; active rows `deleted_at NULL`; 30-day trash rows `deleted_at` + `trash_expires_at` non-NULL with payload retained; tiny tombstones `deleted_at` non-NULL, `trash_expires_at NULL`, `build_json`/`meta_json` = `'null'` (payload cleared; capped 500/account). Columns: `title, build_json, meta_json, version, build_bytes, meta_bytes, created_at, updated_at, deleted_at, trash_expires_at`.
+- **`backup_versions`**: composite PK `(user_id, build_id, version)`; each snapshot stores `title, build_json, meta_json, build_bytes, meta_bytes, created_at, updated_at`. Last 5 kept per build; saves within 15 minutes coalesce into the current version row. Rows are deleted when a trashed build is permanently purged.
+- **`backup_mutations`**: PK `(user_id, client_mutation_id)`; stores `op, build_id, status, result_json, created_at, expires_at` (7-day idempotency retention). Replays return the stored per-item result without re-applying or charging credits again.
+- **`backup_accounts`**: per-account counters (`active_builds, active_bytes, versions_rows, versions_bytes, trash_rows, trash_bytes, tombstone_rows, rows_total`), cached usage, and UTC-day budget counters (`day, daily_credits, daily_sync_calls`).
+- **`backup_meta`**: singleton row `id = 1` with global `total_bytes/total_active_bytes/total_versions_bytes/total_trash_bytes/total_rows`, manual `paused`/`paused_reason`/`paused_at`, global `day` + daily counters, and `last_cleanup_at`.
+- **Indexes**: `idx_backup_builds_user_updated(user_id, updated_at)`, partial `idx_backup_builds_trash_expires(trash_expires_at) WHERE trash_expires_at IS NOT NULL`, partial `idx_backup_builds_tombstones(user_id, updated_at) WHERE deleted_at IS NOT NULL AND trash_expires_at IS NULL`, `idx_backup_versions_user_updated`, `idx_backup_versions_user_build`, `idx_backup_mutations_expires`.
+
+### Limits, quotas and free-tier guards
+
+Active quota bytes count **build_json + meta_json** (`build_bytes + meta_bytes`); history and trash are counted separately. All mutations are pre-checked and re-guarded in conditional SQL (`INSERT ... SELECT ... WHERE`, `UPDATE ... WHERE` with quota subqueries) like Phase 1.
+
+| Limit | Value |
+| --- | --- |
+| Active builds / active bytes | 150 builds / 4 MiB (`4194304`) build+meta bytes |
+| Per-build build / meta size | 256 KiB (`262144`) / 32 KiB (`32768`); title ≤120 chars |
+| Account total | 16 MiB (`16777216`) = active 4 MiB + history 8 MiB + trash 4 MiB |
+| Version history | last 5 versions per build, 8 MiB cap, 15-minute coalesce |
+| Trash | 30-day retention, 4 MiB cap; 500 tombstones/account |
+| Per-account daily budget | 200 write credits (save/put/restore = 8, delete/purge = 4; legacy import = flat 8) + 2000 `POST /v1/me/backup/sync` calls/day |
+| Global daily write budget | 60,000 write credits/day (leaves room in the 100k D1 rows-written free limit for community/auth/votes) |
+| Global storage guard | soft pause at 250 MiB, hard fail-closed at 300 MiB (D1 free limit 500 MB/DB) |
+
+Daily counters reset at UTC midnight (`day` compared against the current UTC date; stale-day counts read as 0 and are reset in the guarded UPDATE). Limits are exported as `BUILD_LIMITS` (raised base limits) and `BACKUP_LIMITS` / `publicBackupLimits()` in `src/backup_store.ts`; `/v1/me` and `/v1/me/backup/usage` return `maxActiveBuilds:150, maxActiveBytes:4194304, maxBuildBytes:262144, maxMetaBytes:32768, maxTitleLength:120, maxImportItems:50, maxPageSize:200, maxVersionsPerBuild:5, versionCoalesceMinutes:15, trashRetentionDays:30, maxTotalBytes:16777216, maxHistoryBytes:8388608, maxTrashBytes:4194304, maxTombstones:500, maxMutationsPerSync:10, dailyWriteCredits:200, dailySyncCalls:2000`.
+
+### Cloud backup endpoints (`/v1/me/backup/*`, `/v1/me/builds/:id/versions*`, `/v1/me/trash*`)
+
+| Method | Path | Body / query | Success response | Errors / notes |
+| --- | --- | --- | --- | --- |
+| `POST` | `/v1/me/backup/sync` | `{ since?, mutations:[{ clientMutationId, op:"put"\|"delete"\|"restore"\|"purge", buildId, baseVersion?, title?, build?, meta?, version?, fromTrash? }] }`; optional `mutations` (0–10), body ≤2 MiB | `200 { ok:true, results:[{ clientMutationId, status, ok, item?, server?, error?, message?, fieldErrors?, limits?, usage?, scope?, created?, alreadyDeleted?, restored?, restoredFrom?, purged?, alreadyPurged? }], items:[Legacy build item…], latestUpdatedAt, hasMore, nextSince, usage, limits, global, daily }` | Mutations apply in order; per-item failures do not abort the batch (`400 invalid_build/invalid_id/invalid_mutation`, `404 build_not_found`, `409 version_conflict` + `server` copy, `409 not_in_trash` + `server`, `410 version_expired`, `413 build_too_large/meta_too_large/storage_quota_exceeded` + `scope:"active"\|"history"\|"trash"\|"total"` + `limits`/`usage`, `409 build_quota_exceeded` + `limits`/`usage`). Success `status:200` (`created/alreadyDeleted/restored/restoredFrom/purged/alreadyPurged` flags). `clientMutationId` = 1–128 chars `[A-Za-z0-9_.:-]`. Idempotent via `backup_mutations` (replay returns stored result; duplicate ids in one batch share the first result; no second credit charge). Body errors: `400 invalid_json`, `400 invalid_sync` (bad/non-array/>10 mutations), `400 invalid_since`, `413 payload_too_large`. `items` uses the same inclusive-`since` delta/pagination contract as `GET /v1/me/builds` (trash/tombstones appear as legacy tombstone items with `build:null, meta:null, deletedAt`). |
+| `GET` | `/v1/me/backup/usage` | none | `200 { ok:true, usage:{ buildsCount, bytesUsed, versionsCount, versionsBytes, trashCount, trashBytes, tombstoneCount, tombstonedCount, totalBuilds, totalBytes, rows }, limits, global:{ ok, paused, resetsAt, reason? }, daily:{ creditsRemaining, creditsUsed, creditsLimit, syncCallsRemaining, syncCallsUsed, syncCallsLimit, resetsAt } }` | `bytesUsed` = active build+meta bytes; `totalBytes` = active+versions+trash; `rows` = `backup_builds` rows (active+trash+tombstone) + `backup_versions` rows. `GET /v1/me` returns the same `usage`, `limits`, `global`, `daily` plus `user`. |
+| `GET` | `/v1/me/builds/:id/versions` | none | `200 { ok:true, buildId, currentVersion, deletedAt, items:[{ buildId, version, title, sizeBytes, buildBytes, metaBytes, createdAt, updatedAt, current }], count, limits:{ maxVersionsPerBuild, versionCoalesceMinutes, maxHistoryBytes } }` | `400 invalid_id`; `404 build_not_found` (missing/other user). Versions ordered newest first. |
+| `GET` | `/v1/me/builds/:id/versions/:version` | path version positive int | `200 { ok:true, item:{ buildId, version, title, build, meta, sizeBytes, buildBytes, metaBytes, createdAt, updatedAt } }` | `400 invalid_id/invalid_version`; `404 build_not_found/version_not_found`. |
+| `POST` | `/v1/me/builds/:id/restore` | `{ version? \| fromTrash:true, baseVersion, clientMutationId }` (exactly one source; body ≤8 KB) | `200 { ok:true, restored:true, restoredFrom:{ version? \| fromTrash:true }, item: build item }` — increments build version, creates a new non-coalesced history snapshot | `409 version_conflict` + `server` (stale `baseVersion`, active build for `fromTrash`, deleted build for version restore); `410 version_expired` (pruned version, expired/purged trash; expired trash is lazily purged to a tombstone; includes `server` when trashed/tombstone); `400 invalid_request` + `fieldErrors`; `404 build_not_found`; budget/global errors below. Idempotent by `clientMutationId` (replays stored result). Costs 8 credits. |
+| `GET` | `/v1/me/trash` | none | `200 { ok:true, items:[{ id, title, version, sizeBytes, buildBytes, metaBytes, createdAt, updatedAt, deletedAt, expiresAt }], count }` | Unexpired trash only (`trash_expires_at > now`), newest deleted first, capped at 500. Expired rows are hidden and purged by cron/lazy restore. |
+| `GET` | `/v1/me/trash/:id` | none | `200 { ok:true, item:{ id, title, build, meta, version, sizeBytes, buildBytes, metaBytes, createdAt, updatedAt, deletedAt, expiresAt } }` | `400 invalid_id`; `404 trash_not_found` (missing/other user/active); `410 version_expired` (expired trash or already-purged tombstone). |
+| `DELETE` | `/v1/me/trash/:id` | none | `200 { ok:true, purged:boolean, alreadyPurged:boolean, item:<tombstone item> }` | Purges trash now: clears payload, deletes that build's versions, leaves a tiny tombstone, trims tombstones beyond 500/account. `404 trash_not_found` for missing/other user/active. Already-purged tombstone returns `200 alreadyPurged:true` (no credit charge). Expired trash may still be purged. Costs 4 credits. |
+
+Version/history behavior: a create inserts version 1; saves within 15 minutes of the latest version row's `updated_at` update that row to the new build version/content (one coalesced version); otherwise a new version row is inserted and the oldest rows beyond the last 5 are deleted. Restores always insert a new version row (no coalesce) and prune to last 5. Deleting a build (legacy DELETE or sync `delete`) moves it to trash, bumps `version` by 1, sets `trash_expires_at = now + 30 days`, and hides payload behind the legacy tombstone shape (`build:null, meta:null, deletedAt`). Purging (sync `purge`, `DELETE /v1/me/trash/:id`, trash expiry) clears the payload, deletes the build's versions, and keeps a tombstone; sync `purge` on an active build returns `409 not_in_trash` with `server`, and on a tombstone returns `200 alreadyPurged:true`.
+
+### Budget, pause and error shapes
+
+Common error body: `{ ok:false, error, message, ...extra }`.
+
+- Quota errors keep the Phase 1 shape: `409 build_quota_exceeded` (`limits:{maxActiveBuilds:150,maxActiveBytes:4194304}`, `usage`), `413 storage_quota_exceeded` (`scope:"active"\|"history"\|"trash"\|"total"`, `limits`, `usage`), `413 build_too_large` / `meta_too_large` (`fieldErrors`).
+- Per-account daily budget exhausted: `429 { ok:false, error:"sync_budget_exceeded", reason:"credits"\|"sync_calls", message, retryAfter, resetsAt, usage, limits, global, daily }` with `Retry-After` header (seconds to next UTC midnight; `resetsAt` = next UTC midnight ISO). Returned before applying any mutations (a rejected sync still counts the sync call if the sync-call budget was available; credits are reserved once for all valid non-replayed mutations in the batch).
+- Global guard (manual `paused=1`, total bytes ≥ 250 MiB soft / ≥ 300 MiB hard, or global daily 60k credits exhausted) or mapped D1 free-tier limit SQL error: `503 { ok:false, error:"cloud_backup_paused", message, reason?, retryAfter, resetsAt, global:{ ok:false, paused:true, resetsAt, reason? }, usage?, limits?, daily? }` with `Retry-After` header. Writes fail closed; reads (`GET /v1/me`, `/v1/me/backup/usage`, version/trash reads, pull-only sync with no new mutations) remain available and report `global.paused:true`.
+- D1 free-limit SQL errors (`D1_ERROR`, daily rows read/written, database full/size limit, rate limit patterns) are caught in backup handlers and globally in the router and mapped to `503 cloud_backup_paused` (`reason:"d1_limit"`) instead of `500`.
+
+### Legacy `/v1/me/builds*` compatibility
+
+Same paths, response shapes, status codes and `since`/import semantics as Phase 1 documented above, now backed by `BACKUP_DB` with raised limits (150 active / 4 MiB active build+meta / 256 KiB build / 32 KiB meta / import max 4 MiB active bytes, body cap 8 MB) and requiring `BACKUP_DB` (`503 database_unavailable` if unbound). `PUT`/import create version 1 snapshots and updates create versions with 15-minute coalesce; `DELETE` moves to trash and returns the same tombstone item shape (`version+1`, `build:null`, `meta:null`, `deletedAt`), idempotent for already-trashed/tombstoned rows; trashed/tombstoned ids still return `409 version_conflict` on PUT; import is flat 8 credits; save = 8 credits, delete = 4 credits; budget/pause errors use the shapes above. `/v1/me` keeps `usage.buildsCount/bytesUsed/tombstonedCount/totalBuilds` (active `bytesUsed` now includes meta bytes; `tombstonedCount` = trash + tombstones; `totalBuilds` = all build rows) and adds the extended usage/limits/global/daily fields.
+
+### Hourly cron cleanup
+
+The existing `17 * * * *` cron calls `runBackupCleanup(BACKUP_DB)` after KV warm-up (non-fatal; skipped when `BACKUP_DB` is unbound). Per run bounds: delete up to 500 expired `backup_mutations` (7-day retention), convert up to 100 expired trash rows to tombstones (deleting their version rows), prune versions beyond the last 5 for up to 100 builds / 500 rows, trim tombstone excess above 500/account (up to 500 per account for up to 100 accounts), reset stale global daily counters, and reconcile `backup_meta` totals from actual rows + `last_cleanup_at`. Bounded so hourly runs stay far inside free D1 write budgets.
+
+---
+
 ## Architecture
 
 ```text
@@ -272,15 +354,18 @@ Static sites on GitHub Pages (no server, no secrets)
 
 | Path | Purpose |
 | --- | --- |
-| `wrangler.toml` | Worker name `iru-api`, KV binding `IRU_KV`, D1 binding `ATLAS_DB` (`iru-api-atlas`), `[vars]` incl. public `TURNSTILE_SITE_KEY`, hourly cron `17 * * * *`, secret notes |
+| `wrangler.toml` | Worker name `iru-api`, KV binding `IRU_KV`, D1 bindings `ATLAS_DB` (`iru-api-atlas`, `migrations/`) and `BACKUP_DB` (`iru-api-backups`, `migrations_backup/`, placeholder id until owner creates the DB), `[vars]` incl. public `TURNSTILE_SITE_KEY`, hourly cron `17 * * * *`, secret notes |
 | `migrations/0001_init.sql` | D1 schema: `submissions` (unique `build_hash`, status/reviewer note/revision/hold + reason codes), `votes`, `reactions`, `rate_limits`, `cache_meta` |
 | `migrations/0002_accounts.sql` | Additive Phase 1 D1 schema: `users` (unique NOCASE `username`, PBKDF2 hash/salt/iterations, recovery-code hashes, `disabled`), `sessions` (`token_hash` PK, expiry/revocation/last_seen, user index), `user_builds` (composite `(user_id, id)` PK, JSON payloads, `version`, `size_bytes`, tombstones, `(user_id, updated_at)` index) |
 | `migrations/0003_submission_edits.sql` | Additive Phase 2 D1 schema: `submissions.owner_user_id` + index, `submissions.meta_json`, `submission_revisions` (content snapshot, `status` incl. `superseded`, `held`/reason codes, reviewer fields, `created_by_user_id`, `(submission_id, revision_number)` unique), `(status, created_at)` index and partial unique one-open-revision index |
+| `migrations_backup/0001_cloud_backup.sql` | v4.8 Phase B backup D1 schema (`BACKUP_DB`): `backup_builds` (active/trash/tombstones), `backup_versions` (last 5), `backup_mutations` (7-day idempotency), `backup_accounts` (counters + daily budgets), `backup_meta` (global bytes/budgets/paused) + indexes |
 | `src/core.ts` | Pure helpers: GitHub headers, reaction normalization, packet extraction + bounded pending preview, query parsing/sanitization, allowlist, cache document validation, release/issue/sharedBuilds/top-voted helpers, CORS/JSON responses (allow methods include `PUT`), `Link` pagination |
-| `src/index.ts` | Worker `fetch` + `scheduled` handlers, legacy GitHub/Pages reads, consolidated KV cache logic, legacy + D1-backed Atlas routes, `/v1/auth/*` + `/v1/me` + `/v1/me/builds*` routes, Phase 2 `/v1/me/submissions*` + `/v1/admin/revision-queue` + `/v1/admin/revisions/{id}` routes, cron warm-up |
+| `src/index.ts` | Worker `fetch` + `scheduled` handlers, legacy GitHub/Pages reads, consolidated KV cache logic, legacy + D1-backed Atlas routes, `/v1/auth/*` + `/v1/me` + `/v1/me/builds*` routes, Phase 2 `/v1/me/submissions*` + `/v1/admin/revision-queue` + `/v1/admin/revisions/{id}` routes, v4.8 `/v1/me/backup/*` + `/v1/me/builds/{id}/versions*` + `/v1/me/builds/{id}/restore` + `/v1/me/trash*` routes, cron warm-up + backup cleanup, D1 limit-error 503 mapping |
 | `src/atlas.ts` | v4 Atlas backend: submissions (Turnstile + rate limits + validation + duplicate block + deterministic filter), anonymous HMAC ballots/votes/reactions, admin queue/detail/patch/delete/merge/rebuild-cache, D1 read-through KV list cache; exports shared Turnstile/rate-limit/body/serializer/slug helpers |
-| `src/accounts.ts` | Workstream D Phase 1 accounts: PBKDF2 password hashing, 256-bit bearer sessions (SHA-256 token hashes, 30-day expiry), 10 single-use recovery codes, hashed-IP/username rate limits (no Turnstile on auth), `/v1/auth/*` + `/v1/me` handlers, build limit constants |
-| `src/builds.ts` | Workstream D Phase 1 cloud builds: user-scoped `/v1/me/builds*` CRUD, optimistic versioning (`409 version_conflict` + server copy), atomic quota guards, tombstones, `since` sync + pagination, idempotent bulk import |
+| `src/accounts.ts` | Workstream D Phase 1 accounts: PBKDF2 password hashing, 256-bit bearer sessions (SHA-256 token hashes, 30-day expiry), 10 single-use recovery codes, hashed-IP/username rate limits (no Turnstile on auth), `/v1/auth/*` + `/v1/me` handlers (extended usage/limits/global/daily), re-exports raised `BUILD_LIMITS`/`BACKUP_LIMITS` |
+| `src/builds.ts` | Legacy-compatible `/v1/me/builds*` handlers backed by `BACKUP_DB` (raised limits, version snapshots, delete-to-trash, flat-8 import budget, `since` sync + pagination) |
+| `src/backup_store.ts` | v4.8 backup limits/budgets, `BACKUP_DB` binding helper, schema row types, usage aggregation, global guard status, atomic per-account/global budget consumption, account/global counter reconciliation, D1 limit-error detection, lazy `user_builds` migration |
+| `src/backup.ts` | v4.8 cloud backup core/handlers: guarded create/update/delete-to-trash/restore/purge, version coalesce/prune/restore, idempotent sync batches, usage endpoint, version/trash endpoints, restore endpoint, budget/pause responses, bounded hourly cleanup |
 | `src/revisions.ts` | Workstream D Phase 2 owned submissions + edit revisions: owner list/detail/revision-create handlers, content filter/rate limits/validation reuse (no Turnstile on authenticated revisions), revision serializers, admin revision queue/detail/decision with guarded in-place approval batch, cache invalidation, revision history cap/archiving |
 | `src/filter.ts` + `src/assets/lexicon.json` | Deterministic content-quality filter + bundled LDNOOBW lexicon asset (see `NOTICE.md`); regenerated with `npm run lexicon` (`scripts/fetch-lexicon.mjs`) |
 | `src/core.test.ts` | 54 Vitest unit tests for core helpers (includes ported Siralim Atlas votes worker tests) |
@@ -288,8 +373,9 @@ Static sites on GitHub Pages (no server, no secrets)
 | `src/atlas.test.ts` | 23 Vitest D1-backed tests (node:sqlite adapter in `src/test_d1.ts`) covering submissions (including rule-blocked builds stored for review), filter holds/rejects, ballots, admin API, live publish/slug/cache invalidation, public status feeds, auth rate limits, CORS allowlist, rate limits |
 | `src/filter.test.ts` | 13 Vitest filter/normalization/heuristics tests |
 | `src/accounts.test.ts` | 32 Vitest tests for password/recovery/session crypto, registration validation/uniqueness (no Turnstile requirement)/rate limits, enumeration-safe login, session auth/expiry/revocation, idempotent logout, recovery single-use + concurrent redemption + session revocation, password change, CORS/no-store, DB-unavailable 503s |
-| `src/builds.test.ts` | 18 Vitest tests for cloud-build auth gating, validation/size caps, create/update/delete, version conflicts + concurrent writers, IDOR cross-user isolation, tombstones, `since` sync + 200-item pagination, 50-build and 2 MB quotas, idempotent import + conflict details, end-to-end register→builds |
-| `src/revisions.test.ts` | 17 Vitest Phase 2 tests: guest vs owned submissions, invalid bearer 401, owner list/detail isolation + pagination, revision validation/filter holds+rejects/rate limits (no Turnstile requirement), 409 open-revision lock + DB partial unique index, pending/needs_changes/declined leaving live feeds/detail untouched, admin auth/no-store, revision queue/detail, in-place approval preserving id/slug/votes + cache invalidation, first-time publish via revision, duplicate hash blocking + own-hash allowance, concurrent double-approve guard, 20-revision retention cap + history archiving (214 tests total across 7 files) |
+| `src/builds.test.ts` | 18 Vitest tests for legacy cloud-build compatibility on BACKUP_DB: auth gating, validation/size caps (256 KiB/32 KiB), create/update/delete-to-trash, version conflicts + concurrent writers, IDOR cross-user isolation, `since` sync + 200-item pagination, 150-build and 4 MiB quotas, idempotent import + conflict details, end-to-end register→builds |
+| `src/backup.test.ts` | 22 Vitest v4.8 tests (offline sqlite adapter + `migrations_backup/0001_cloud_backup.sql`): auth/usage/legacy migration, version coalesce/prune/restore, trash expiry/preview/purge + tombstone cap, sync partial batches/idempotent replay/conflicts, quotas (builds/active/history/trash/per-build/meta), per-account credits + sync-call budgets + UTC reset, global soft/hard/daily guards + 429/503 shapes, D1 limit-error mapping, bounded cleanup + cron hook |
+| `src/revisions.test.ts` | 17 Vitest Phase 2 tests: guest vs owned submissions, invalid bearer 401, owner list/detail isolation + pagination, revision validation/filter holds+rejects/rate limits (no Turnstile requirement), 409 open-revision lock + DB partial unique index, pending/needs_changes/declined leaving live feeds/detail untouched, admin auth/no-store, revision queue/detail, in-place approval preserving id/slug/votes + cache invalidation, first-time publish via revision, duplicate hash blocking + own-hash allowance, concurrent double-approve guard, 20-revision retention cap + history archiving (236 tests total across 8 files) |
 | `package.json` + `package-lock.json` | Scripts: `test`, `typecheck`, `dev`, `deploy`, `lexicon`; devDependencies only (TypeScript, Vitest, Wrangler) |
 | `tsconfig.json`, `vitest.config.ts` | Typecheck + test config |
 | `.dev.vars.example` | Copy to `.dev.vars` (gitignored) for local secrets (`GITHUB_TOKEN`, `ADMIN_TOKEN`, `TURNSTILE_SECRET`, `BALLOT_SECRET`, `TURNSTILE_SITE_KEY`) |
@@ -749,10 +835,12 @@ Prerequisites: a free Cloudflare account, Node.js/npm, and this repository clone
 
 5. **Apply D1 migrations, then deploy**
 
-   For an existing deployment, apply the additive accounts/builds migration before deploying the new Worker code (one-time owner action; safe `IF NOT EXISTS` DDL, existing tables untouched):
+   For an existing deployment, apply the additive ATLAS_DB migrations first (owner action; safe `IF NOT EXISTS`/one-shot DDL, existing tables untouched). For v4.8 Phase B also create the separate backup database (`iru-api-backups`, 2nd of 10 free D1 databases), replace the placeholder `BACKUP_DB` `database_id` in `wrangler.toml` with the id printed by `d1 create`, then apply its schema and deploy:
 
    ```bash
    npx wrangler d1 migrations apply ATLAS_DB --remote
+   npx wrangler d1 create iru-api-backups   # paste printed database_id into wrangler.toml BACKUP_DB
+   npx wrangler d1 migrations apply BACKUP_DB --remote --config wrangler.toml
    npx wrangler deploy
    ```
 
@@ -829,7 +917,7 @@ npx wrangler dev
   ```
 
 - Try endpoints with `curl http://localhost:8787/health`, etc. Local tests and `wrangler dev` never deploy anything.
-- For local accounts/cloud builds, apply migrations to the local D1 database first: `npx wrangler d1 migrations apply ATLAS_DB --local` (local-only; tests use the in-memory `node:sqlite` adapter instead). Never run `--remote` from tests or agents.
+- For local accounts/cloud builds, apply migrations to the local D1 databases first: `npx wrangler d1 migrations apply ATLAS_DB --local` and `npx wrangler d1 migrations apply BACKUP_DB --local` (local-only; tests use the in-memory `node:sqlite` adapter instead). Never run `--remote` from tests or agents.
 - `npm test` runs Vitest with mocked `fetch`, in-memory KV and in-memory D1 (`src/test_d1.ts`); no network is needed.
 - `npm run deploy` / `npx wrangler deploy` is the only deployment action and requires your Cloudflare login and a real KV namespace id. `npx wrangler deploy --dry-run` bundles/validates config without uploading.
 
@@ -941,6 +1029,7 @@ There are no tests that hit the network or deploy the Worker; D1 migrations are 
 
 ## Verification summary
 
-- `npm test`: **213 passing** across 7 files (54 core + 56 index + 23 atlas + 13 filter + 32 accounts + 18 builds + 17 revisions).
+- `npm test`: **236 passing** across 8 files (54 core + 56 index + 24 atlas + 13 filter + 32 accounts + 18 builds + 17 revisions + 22 backup).
 - `npm run typecheck`: clean (`tsc --noEmit`, zero errors).
-- Phase 1 migration `migrations/0002_accounts.sql` and Phase 2 migration `migrations/0003_submission_edits.sql` are additive and were **not** applied to remote D1; the Worker was **not** deployed, and no live API calls were made. Remote migration + deploy remain manual owner steps (see Deploy guide step 5).
+- `npx wrangler deploy --dry-run`: bundles cleanly offline with `ATLAS_DB`, `BACKUP_DB` (placeholder id) and `IRU_KV` bindings.
+- Phase 1 migration `migrations/0002_accounts.sql`, Phase 2 migration `migrations/0003_submission_edits.sql` and Phase B `migrations_backup/0001_cloud_backup.sql` are additive and were **not** applied to remote D1; the `iru-api-backups` database was **not** created, the Worker was **not** deployed, and no live API calls were made. Remote DB creation, placeholder id replacement, migrations and deploy remain manual owner steps (see Deploy guide step 5).

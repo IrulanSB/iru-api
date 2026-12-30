@@ -24,6 +24,20 @@ import {
   type RateLimitRule,
 } from './atlas';
 import { isRecord, jsonResponse, type D1DatabaseLike, type Env } from './core';
+import {
+  BACKUP_LIMITS,
+  computeBackupUsage,
+  getBackupGlobalStatus,
+  getDailyStatus,
+  maybeMigrateLegacyBuilds,
+  publicBackupLimits,
+  resetsAtIso,
+  type BackupDailyStatus,
+  type BackupGlobalStatus,
+  type BackupUsage,
+} from './backup_store';
+
+export { BACKUP_LIMITS, BUILD_LIMITS } from './backup_store';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -46,17 +60,6 @@ export const SESSION_TOKEN_BYTES = 32; // 256 bits -> 43-char base64url
 export const PASSWORD_SALT_BYTES = 16;
 export const PASSWORD_HASH_BITS = 256;
 
-/** Per-user cloud build quotas and payload limits (shared with builds.ts + /v1/me). */
-export const BUILD_LIMITS = {
-  maxActiveBuilds: 50,
-  maxActiveBytes: 2 * 1024 * 1024, // 2,097,152 bytes of active build_json
-  maxBuildBytes: 131072,
-  maxMetaBytes: 16384,
-  maxTitleLength: 120,
-  maxImportItems: 50,
-  maxPageSize: 200,
-} as const;
-
 export const AUTH_RATE_LIMITS = {
   registerIpHour: { limit: 10, windowSeconds: 3600 },
   registerIpDay: { limit: 30, windowSeconds: 86400 },
@@ -73,7 +76,10 @@ export const AUTH_RATE_LIMITS = {
 
 export interface AccountsContext {
   env: Env;
+  /** ATLAS_DB: users, sessions, submissions. */
   db: D1DatabaseLike;
+  /** BACKUP_DB: dedicated cloud-backup database (optional for auth-only test/deploy states). */
+  backupDb?: D1DatabaseLike;
   corsOrigin: string | null;
 }
 
@@ -916,27 +922,64 @@ interface UsageRow {
 export async function handleMe(request: Request, ctx: AccountsContext): Promise<Response> {
   const auth = await authenticateRequest(request, ctx.db);
   if (!auth.ok) return authFailureResponse(auth, ctx.corsOrigin);
-  const stats = await dbFirst<UsageRow>(
-    ctx.db,
-    `SELECT
-       COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS active_count,
-       COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN size_bytes ELSE 0 END), 0) AS active_bytes,
-       COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS tombstone_count,
-       COUNT(*) AS total_count
-     FROM user_builds WHERE user_id = ?`,
-    auth.session.user.id,
-  );
-  const usage = {
-    buildsCount: Number(stats?.active_count ?? 0),
-    bytesUsed: Number(stats?.active_bytes ?? 0),
-    tombstonedCount: Number(stats?.tombstone_count ?? 0),
-    totalBuilds: Number(stats?.total_count ?? 0),
-  };
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const userId = auth.session.user.id;
+  let usage: BackupUsage;
+  let global: BackupGlobalStatus;
+  let daily: BackupDailyStatus;
+  if (ctx.backupDb) {
+    await maybeMigrateLegacyBuilds(ctx.db, ctx.backupDb, userId, nowIso);
+    usage = await computeBackupUsage(ctx.backupDb, userId);
+    global = (await getBackupGlobalStatus(ctx.backupDb, nowMs)).status;
+    daily = await getDailyStatus(ctx.backupDb, userId, nowMs);
+  } else {
+    // Fallback for auth-only deployments/tests without BACKUP_DB bound.
+    const stats = await dbFirst<UsageRow>(
+      ctx.db,
+      `SELECT
+         COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS active_count,
+         COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN size_bytes ELSE 0 END), 0) AS active_bytes,
+         COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS tombstone_count,
+         COUNT(*) AS total_count
+       FROM user_builds WHERE user_id = ?`,
+      userId,
+    );
+    const activeBytes = Number(stats?.active_bytes ?? 0);
+    const tombstoneCount = Number(stats?.tombstone_count ?? 0);
+    const totalBuilds = Number(stats?.total_count ?? 0);
+    usage = {
+      buildsCount: Number(stats?.active_count ?? 0),
+      bytesUsed: activeBytes,
+      versionsCount: 0,
+      versionsBytes: 0,
+      trashCount: 0,
+      trashBytes: 0,
+      tombstoneCount,
+      tombstonedCount: tombstoneCount,
+      totalBuilds,
+      totalBytes: activeBytes,
+      rows: totalBuilds,
+    };
+    const resetsAt = resetsAtIso(nowMs);
+    global = { ok: true, paused: false, resetsAt };
+    daily = {
+      creditsRemaining: BACKUP_LIMITS.dailyWriteCredits,
+      creditsUsed: 0,
+      creditsLimit: BACKUP_LIMITS.dailyWriteCredits,
+      syncCallsRemaining: BACKUP_LIMITS.dailySyncCalls,
+      syncCallsUsed: 0,
+      syncCallsLimit: BACKUP_LIMITS.dailySyncCalls,
+      resetsAt,
+    };
+  }
   return authJson(ctx, {
     ok: true,
     user: auth.session.user,
     usage,
-    limits: { ...BUILD_LIMITS },
+    limits: publicBackupLimits(),
+    global,
+    daily,
   });
 }
 
@@ -958,5 +1001,12 @@ export function accountEndpointIndex(): Record<string, unknown> {
     mySubmissions: 'GET /v1/me/submissions',
     mySubmission: 'GET /v1/me/submissions/{id}',
     mySubmissionRevisions: 'POST /v1/me/submissions/{id}/revisions',
+    backupSync: 'POST /v1/me/backup/sync',
+    backupUsage: 'GET /v1/me/backup/usage',
+    myBuildVersions: 'GET /v1/me/builds/{id}/versions',
+    myBuildVersion: 'GET /v1/me/builds/{id}/versions/{version}',
+    myBuildRestore: 'POST /v1/me/builds/{id}/restore',
+    myTrash: 'GET /v1/me/trash',
+    myTrashItem: 'GET|DELETE /v1/me/trash/{id}',
   };
 }

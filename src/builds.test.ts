@@ -10,12 +10,14 @@ import type { Env } from './core';
 const MIGRATION_SQL =
   (fs.readFileSync('migrations/0001_init.sql', 'utf8') as string) +
   '\n' +
-  (fs.readFileSync('migrations/0002_accounts.sql', 'utf8') as string);
+  (fs.readFileSync('migrations/0002_accounts.sql', 'utf8') as string) +
+  '\n' +
+  (fs.readFileSync('migrations_backup/0001_cloud_backup.sql', 'utf8') as string);
 const TURNSTILE_SECRET = 'test-turnstile-secret';
-const MAX_BUILD = BUILD_LIMITS.maxBuildBytes; // 131072
-const MAX_META = BUILD_LIMITS.maxMetaBytes; // 16384
-const MAX_ACTIVE_BYTES = BUILD_LIMITS.maxActiveBytes; // 2097152
-const MAX_ACTIVE_BUILDS = BUILD_LIMITS.maxActiveBuilds; // 50
+const MAX_BUILD = BUILD_LIMITS.maxBuildBytes; // 262144
+const MAX_META = BUILD_LIMITS.maxMetaBytes; // 32768
+const MAX_ACTIVE_BYTES = BUILD_LIMITS.maxActiveBytes; // 4194304
+const MAX_ACTIVE_BUILDS = BUILD_LIMITS.maxActiveBuilds; // 150
 
 function makeD1(): SqliteD1 {
   return new SqliteD1(MIGRATION_SQL);
@@ -24,6 +26,7 @@ function makeD1(): SqliteD1 {
 function makeEnv(db: SqliteD1, extra: Partial<Env> = {}): Env {
   return {
     ATLAS_DB: db,
+    BACKUP_DB: db,
     ALLOWED_ORIGIN: '*',
     ADMIN_TOKEN: 'test-admin-token-value',
     TURNSTILE_SECRET,
@@ -99,6 +102,14 @@ async function seedUser(
        VALUES (?, ?, ?, ?, ?, NULL)`,
     )
     .run(tokenHash, userId, now, expires, now);
+  // These legacy contract tests exercise quantities past the new daily write
+  // budget; pre-credit the account so budget limits do not interfere.
+  db.raw
+    .prepare(
+      `INSERT OR IGNORE INTO backup_accounts (user_id, day, daily_credits, daily_sync_calls, updated_at)
+       VALUES (?, ?, -1000000, -1000000, ?)`,
+    )
+    .run(userId, now.slice(0, 10), now);
   return { userId, token };
 }
 
@@ -307,9 +318,9 @@ describe('PUT /v1/me/builds/:id (create + update)', () => {
 
     const me = await getMeData(env, token);
     expect(me.status).toBe(200);
-    expect(me.json.usage).toEqual({
+    expect(me.json.usage).toMatchObject({
       buildsCount: 1,
-      bytesUsed: buildBytes(build),
+      bytesUsed: buildBytes(build) + buildBytes({}),
       tombstonedCount: 0,
       totalBuilds: 1,
     });
@@ -374,7 +385,7 @@ describe('PUT /v1/me/builds/:id (create + update)', () => {
     // Oversized request body -> 413 payload_too_large.
     const oversized = await putBuild(env, token, id, {
       title: 'x',
-      build: { data: 'x'.repeat(200 * 1024) },
+      build: { data: 'x'.repeat(400 * 1024) },
     });
     expect(oversized.status).toBe(413);
     expect(oversized.json.error).toBe('payload_too_large');
@@ -385,7 +396,7 @@ describe('PUT /v1/me/builds/:id (create + update)', () => {
     expect((await getBuild(env, token, id)).status).toBe(404);
   });
 
-  it('accepts 120-char titles and enforces the exact 131072-byte build / 16384-byte meta caps', async () => {
+  it('accepts 120-char titles and enforces the exact 262144-byte build / 32768-byte meta caps', async () => {
     const db = makeD1();
     const env = makeEnv(db);
     const { token } = await seedUser(db, 'alice');
@@ -532,7 +543,7 @@ describe('PUT /v1/me/builds/:id (create + update)', () => {
     expect(loser.json.error).toBe('version_conflict');
     expect(loser.json.server).toEqual(winner.json.item);
     expect((await getBuild(env, token, id)).json.item).toEqual(winner.json.item);
-    const row: any = db.raw.prepare('SELECT version, title FROM user_builds WHERE id = ?').get(id);
+    const row: any = db.raw.prepare('SELECT version, title FROM backup_builds WHERE id = ?').get(id);
     expect(Number(row.version)).toBe(2);
     expect(row.title).toBe(winner.json.item.title);
 
@@ -624,7 +635,7 @@ describe('cloud build ownership isolation (IDOR)', () => {
     expect(bobAfter.json.items).toHaveLength(1);
     expect(bobAfter.json.items[0]).toMatchObject({ id, title: 'Bob Build v2', version: 3 });
     expect(bobAfter.json.items[0].deletedAt).not.toBeNull();
-    const rows: any[] = db.raw.prepare('SELECT user_id, id FROM user_builds ORDER BY user_id').all();
+    const rows: any[] = db.raw.prepare('SELECT user_id, id FROM backup_builds ORDER BY user_id').all();
     expect(rows).toHaveLength(2);
     expect(new Set(rows.map((r) => r.user_id))).toEqual(new Set([alice.userId, bob.userId]));
   });
@@ -645,7 +656,7 @@ describe('DELETE /v1/me/builds/:id (tombstones)', () => {
     expect(created.status).toBe(201);
     expect((await getMeData(env, token)).json.usage).toMatchObject({
       buildsCount: 1,
-      bytesUsed: buildBytes(build),
+      bytesUsed: buildBytes(build) + buildBytes({ keep: false }),
       tombstonedCount: 0,
       totalBuilds: 1,
     });
@@ -673,15 +684,24 @@ describe('DELETE /v1/me/builds/:id (tombstones)', () => {
     });
     expect(deleted.json.item.deletedAt).not.toBeNull();
 
-    // Quota is freed immediately.
+    // Active quota is freed immediately; payload is retained in the 30-day trash.
     const me = await getMeData(env, token);
-    expect(me.json.usage).toEqual({ buildsCount: 0, bytesUsed: 0, tombstonedCount: 1, totalBuilds: 1 });
-    const row: any = db.raw.prepare('SELECT build_json, meta_json, size_bytes, deleted_at, version FROM user_builds WHERE id = ?').get(id);
-    expect(row.build_json).toBe('null');
-    expect(row.meta_json).toBe('null');
-    expect(Number(row.size_bytes)).toBe(0);
-    expect(Number(row.version)).toBe(2);
+    expect(me.json.usage).toMatchObject({
+      buildsCount: 0,
+      bytesUsed: 0,
+      tombstonedCount: 1,
+      totalBuilds: 1,
+      trashCount: 1,
+    });
+    const row: any = db.raw
+      .prepare(
+        'SELECT build_json, meta_json, build_bytes, meta_bytes, deleted_at, trash_expires_at, version FROM backup_builds WHERE id = ?',
+      )
+      .get(id);
+    expect(row.build_json).not.toBe('null');
     expect(row.deleted_at).not.toBeNull();
+    expect(row.trash_expires_at).not.toBeNull();
+    expect(Number(row.version)).toBe(2);
 
     // GET single and list both return the tombstone.
     const fetched = await getBuild(env, token, id);
@@ -813,8 +833,8 @@ describe('GET /v1/me/builds?since=', () => {
     const env = makeEnv(db);
     const { userId, token } = await seedUser(db, 'pagination');
     const insert = db.raw.prepare(
-      `INSERT INTO user_builds (user_id, id, title, build_json, meta_json, version, size_bytes, created_at, updated_at, deleted_at)
-       VALUES (?, ?, ?, ?, '{}', 1, ?, ?, ?, NULL)`,
+      `INSERT INTO backup_builds (user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes, created_at, updated_at, deleted_at, trash_expires_at)
+       VALUES (?, ?, ?, ?, '{}', 1, ?, 2, ?, ?, NULL, NULL)`,
     );
     const base = Date.UTC(2026, 0, 1, 0, 0, 0);
     for (let i = 0; i < 205; i += 1) {
@@ -846,7 +866,7 @@ describe('GET /v1/me/builds?since=', () => {
 // ---------------------------------------------------------------------------
 
 describe('cloud build quotas', () => {
-  it('enforces the 50 active build limit (409 build_quota_exceeded) and frees it on delete', async () => {
+  it('enforces the 150 active build limit (409 build_quota_exceeded) and frees it on delete', async () => {
     const db = makeD1();
     const env = makeEnv(db);
     const { token } = await seedUser(db, 'alice');
@@ -854,40 +874,49 @@ describe('cloud build quotas', () => {
       const res = await putBuild(env, token, makeId(i), { title: `Build ${i}`, build: { n: i } });
       expect(res.status).toBe(201);
     }
-    const over = await putBuild(env, token, makeId(50), { title: 'One too many', build: { n: 50 } });
+    const over = await putBuild(env, token, makeId(MAX_ACTIVE_BUILDS), { title: 'One too many', build: { n: 50 } });
     expect(over.status).toBe(409);
     expect(over.json.error).toBe('build_quota_exceeded');
-    expect(over.json.limits).toEqual({ maxActiveBuilds: 50, maxActiveBytes: MAX_ACTIVE_BYTES });
-    expect(over.json.usage.buildsCount).toBe(50);
-    expect((await getBuild(env, token, makeId(50))).status).toBe(404);
-    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(50);
+    expect(over.json.limits).toEqual({ maxActiveBuilds: MAX_ACTIVE_BUILDS, maxActiveBytes: MAX_ACTIVE_BYTES });
+    expect(over.json.usage.buildsCount).toBe(MAX_ACTIVE_BUILDS);
+    expect((await getBuild(env, token, makeId(MAX_ACTIVE_BUILDS))).status).toBe(404);
+    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(MAX_ACTIVE_BUILDS);
 
     // Delete one -> quota freed; new build succeeds; updating an existing build
     // does not consume another slot.
     expect((await deleteBuild(env, token, makeId(0))).status).toBe(200);
-    expect((await putBuild(env, token, makeId(50), { title: 'Now fits', build: { n: 50 } })).status).toBe(201);
+    expect((await putBuild(env, token, makeId(MAX_ACTIVE_BUILDS), { title: 'Now fits', build: { n: 50 } })).status).toBe(201);
     const update = await putBuild(env, token, makeId(1), { title: 'Updated', build: { n: 101 }, baseVersion: 1 });
     expect(update.status).toBe(200);
-    expect((await getMeData(env, token)).json.usage).toMatchObject({ buildsCount: 50, tombstonedCount: 1, totalBuilds: 51 });
+    expect((await getMeData(env, token)).json.usage).toMatchObject({
+      buildsCount: MAX_ACTIVE_BUILDS,
+      tombstonedCount: 1,
+      totalBuilds: MAX_ACTIVE_BUILDS + 1,
+    });
   });
 
-  it('enforces the 2 MB active byte limit on create and update (413 storage_quota_exceeded) and frees it on delete', async () => {
+  it('enforces the 4 MiB active byte limit on create and update (413 storage_quota_exceeded) and frees it on delete', async () => {
     const db = makeD1();
     const env = makeEnv(db);
     const alice = await seedUser(db, 'alice');
     const big = () => sizedBuild(MAX_BUILD);
-    // 16 × 131072 = 2097152 bytes exactly -> allowed.
-    for (let i = 0; i < 16; i += 1) {
+    // 15 × 262144 + 1 × 262112 builds + 16 × 2-byte meta = 4194304 bytes exactly.
+    for (let i = 0; i < 15; i += 1) {
       const res = await putBuild(env, alice.token, makeId(i), { title: `Big ${i}`, build: big() });
       expect(res.status).toBe(201);
     }
+    const exactLast = await putBuild(env, alice.token, makeId(15), {
+      title: 'Big 15',
+      build: sizedBuild(MAX_BUILD - 32),
+    });
+    expect(exactLast.status).toBe(201);
     const me = await getMeData(env, alice.token);
     expect(me.json.usage.bytesUsed).toBe(MAX_ACTIVE_BYTES);
 
     const over = await putBuild(env, alice.token, makeId(16), { title: 'Small overflow', build: { n: 1 } });
     expect(over.status).toBe(413);
     expect(over.json.error).toBe('storage_quota_exceeded');
-    expect(over.json.limits).toEqual({ maxActiveBuilds: 50, maxActiveBytes: MAX_ACTIVE_BYTES });
+    expect(over.json.limits).toEqual({ maxActiveBuilds: MAX_ACTIVE_BUILDS, maxActiveBytes: MAX_ACTIVE_BYTES });
     expect((await getBuild(env, alice.token, makeId(16))).status).toBe(404);
 
     // Delete one big build -> small build fits again.
@@ -1053,7 +1082,7 @@ describe('POST /v1/me/builds/import', () => {
     expect(tooMuchMeta.status).toBe(413);
     expect(tooMuchMeta.json.itemErrors[0]).toMatchObject({ index: 0, id: 'valid_0004', error: 'meta_too_large' });
 
-    // Total build bytes > 2 MB -> 413 storage_quota_exceeded (17 × 131072).
+    // Total active bytes > 4 MiB -> 413 storage_quota_exceeded (17 × 262144 + metas).
     const manyBig = Array.from({ length: 17 }, (_, i) => ({
       id: makeId(i),
       title: `Big ${i}`,
@@ -1064,25 +1093,31 @@ describe('POST /v1/me/builds/import', () => {
     expect(totalOver.json.error).toBe('storage_quota_exceeded');
     expect((await listBuilds(env, token)).json.items).toEqual([]);
 
-    // Exactly 16 max builds = 2 MB fits and all are created.
-    const exact = await importBuilds(env, token, { builds: manyBig.slice(0, 16) });
+    // Exactly 4 MiB active (15 max builds + one 32-byte-shorter build + metas) fits.
+    const exactItems = manyBig.slice(0, 16).map((item, i) =>
+      i === 15 ? { ...item, build: sizedBuild(MAX_BUILD - 32) } : item,
+    );
+    const exact = await importBuilds(env, token, { builds: exactItems });
     expect(exact.status).toBe(200);
     expect(exact.json.created).toHaveLength(16);
     expect((await getMeData(env, token)).json.usage.bytesUsed).toBe(MAX_ACTIVE_BYTES);
   });
 
-  it('pre-checks active quotas: rejects an import that would exceed 50 active builds without inserting any item', async () => {
+  it('pre-checks active quotas: rejects an import that would exceed 150 active builds without inserting any item', async () => {
     const db = makeD1();
     const env = makeEnv(db);
     const { token } = await seedUser(db, 'alice');
-    const fortyNine = Array.from({ length: 49 }, (_, i) => ({
-      id: makeId(i),
-      title: `Build ${i}`,
-      build: { n: i },
-    }));
-    const seed = await importBuilds(env, token, { builds: fortyNine });
-    expect(seed.status).toBe(200);
-    expect(seed.json.created).toHaveLength(49);
+    const makeBatch = (start: number, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: makeId(start + i),
+        title: `Build ${start + i}`,
+        build: { n: start + i },
+      }));
+    // Imports cap at 50 items each; prefill 150 - 1 = 149 builds in 3 batches.
+    expect((await importBuilds(env, token, { builds: makeBatch(0, 50) })).json.created).toHaveLength(50);
+    expect((await importBuilds(env, token, { builds: makeBatch(50, 50) })).json.created).toHaveLength(50);
+    expect((await importBuilds(env, token, { builds: makeBatch(100, 49) })).json.created).toHaveLength(49);
+    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(149);
 
     const over = await importBuilds(env, token, {
       builds: [
@@ -1092,16 +1127,16 @@ describe('POST /v1/me/builds/import', () => {
     });
     expect(over.status).toBe(409);
     expect(over.json.error).toBe('build_quota_exceeded');
-    expect(over.json.usage.buildsCount).toBe(49);
+    expect(over.json.usage.buildsCount).toBe(149);
     expect((await getBuild(env, token, 'extra_0001')).status).toBe(404);
-    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(49);
+    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(149);
 
     const fits = await importBuilds(env, token, {
       builds: [{ id: 'extra_0003', title: 'Extra 3', build: { n: 3 } }],
     });
     expect(fits.status).toBe(200);
     expect(fits.json.created).toHaveLength(1);
-    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(50);
+    expect((await getMeData(env, token)).json.usage.buildsCount).toBe(MAX_ACTIVE_BUILDS);
   });
 });
 
@@ -1137,7 +1172,12 @@ describe('cloud builds integration + routing', () => {
     expect((await getMeData(env, token)).json).toMatchObject({
       ok: true,
       user: reg.user,
-      usage: { buildsCount: 1, bytesUsed: buildBytes(build), tombstonedCount: 0, totalBuilds: 1 },
+      usage: {
+        buildsCount: 1,
+        bytesUsed: buildBytes(build) + buildBytes({}),
+        tombstonedCount: 0,
+        totalBuilds: 1,
+      },
     });
 
     // Second session from login sees the same cloud build.

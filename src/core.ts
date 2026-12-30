@@ -92,6 +92,8 @@ export interface Env {
   IRU_KV?: KVNamespaceLike;
   /** Cloudflare D1 database binding (source of truth for Atlas submissions/votes). */
   ATLAS_DB?: D1DatabaseLike;
+  /** Dedicated cloud backup D1 database binding (iru-api-backups). */
+  BACKUP_DB?: D1DatabaseLike;
   GITHUB_OWNER?: string;
   ATLAS_REPO?: string;
   FE_REPO?: string;

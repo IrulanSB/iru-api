@@ -41,6 +41,23 @@ import {
   handleBuildPut,
 } from './builds';
 import {
+  handleBackupSync,
+  handleBackupUsage,
+  handleBuildRestore,
+  handleBuildVersionGet,
+  handleBuildVersionsList,
+  handleTrashGet,
+  handleTrashList,
+  handleTrashPurge,
+  runBackupCleanup,
+} from './backup';
+import {
+  getBackupDb,
+  isD1LimitError,
+  resetsAtIso,
+  retryAfterSeconds,
+} from './backup_store';
+import {
   atlasEndpointIndex,
   atlasTurnstileHealth,
   getAtlasDb,
@@ -1783,7 +1800,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         }
       : null;
     const accountsContext: AccountsContext | null = atlasDb
-      ? { env, db: atlasDb, corsOrigin }
+      ? { env, db: atlasDb, backupDb: getBackupDb(env), corsOrigin }
       : null;
 
     if (request.method === 'OPTIONS') return preflightResponse(corsOrigin);
@@ -2022,6 +2039,179 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         );
       }
       return handleMe(request, accountsContext);
+    }
+
+    // ------------------------------------------------------------------
+    // v4.8 Phase B: cloud backup sync/usage/versions/trash (BACKUP_DB)
+    // ------------------------------------------------------------------
+    if (path === '/v1/me/backup/sync') {
+      if (request.method !== 'POST') {
+        return methodNotAllowed(
+          'POST, OPTIONS',
+          'Only POST and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBackupSync(request, accountsContext);
+    }
+
+    if (path === '/v1/me/backup/usage') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBackupUsage(request, accountsContext);
+    }
+
+    if (path === '/v1/me/trash') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleTrashList(request, accountsContext);
+    }
+
+    const trashItemMatch = /^\/v1\/me\/trash\/([^/]+)$/.exec(path);
+    if (trashItemMatch) {
+      const decodedTrashId = decodeSegment(trashItemMatch[1]);
+      if (decodedTrashId === null) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Build id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (request.method !== 'GET' && request.method !== 'DELETE') {
+        return methodNotAllowed(
+          'GET, DELETE, OPTIONS',
+          'Only GET, DELETE and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      if (request.method === 'GET') return handleTrashGet(request, accountsContext, decodedTrashId);
+      return handleTrashPurge(request, accountsContext, decodedTrashId);
+    }
+
+    const buildVersionsMatch = /^\/v1\/me\/builds\/([^/]+)\/versions$/.exec(path);
+    if (buildVersionsMatch) {
+      const decodedVersionBuildId = decodeSegment(buildVersionsMatch[1]);
+      if (decodedVersionBuildId === null) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Build id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBuildVersionsList(request, accountsContext, decodedVersionBuildId);
+    }
+
+    const buildVersionMatch = /^\/v1\/me\/builds\/([^/]+)\/versions\/([^/]+)$/.exec(path);
+    if (buildVersionMatch) {
+      const decodedVersionBuildId = decodeSegment(buildVersionMatch[1]);
+      const decodedVersionNumber = decodeSegment(buildVersionMatch[2]);
+      if (decodedVersionBuildId === null || decodedVersionNumber === null) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Build id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBuildVersionGet(
+        request,
+        accountsContext,
+        decodedVersionBuildId,
+        decodedVersionNumber,
+      );
+    }
+
+    const buildRestoreMatch = /^\/v1\/me\/builds\/([^/]+)\/restore$/.exec(path);
+    if (buildRestoreMatch) {
+      const decodedRestoreBuildId = decodeSegment(buildRestoreMatch[1]);
+      if (decodedRestoreBuildId === null) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Build id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (request.method !== 'POST') {
+        return methodNotAllowed(
+          'POST, OPTIONS',
+          'Only POST and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      if (!accountsContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Cloud backup storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleBuildRestore(request, accountsContext, decodedRestoreBuildId);
     }
 
     if (path === '/v1/me/builds') {
@@ -2311,7 +2501,26 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       { ok: false, error: 'not_found', message: 'Unknown endpoint.' },
       { status: 404, corsOrigin },
     );
-  } catch {
+  } catch (error) {
+    // Map Cloudflare D1 free-tier limit SQL errors to a graceful paused state
+    // instead of a generic 500 (backup writes fail closed, reads stay safe).
+    if (isD1LimitError(error)) {
+      const nowMs = Date.now();
+      const retryAfter = retryAfterSeconds(nowMs);
+      const resetsAt = resetsAtIso(nowMs);
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'cloud_backup_paused',
+          message: 'Cloud backup is temporarily paused while storage limits recover. Please try again later.',
+          reason: 'd1_limit',
+          retryAfter,
+          resetsAt,
+          global: { ok: false, paused: true, resetsAt, reason: 'd1_limit' },
+        },
+        { status: 503, corsOrigin, extraHeaders: { 'Retry-After': String(retryAfter) } },
+      );
+    }
     // Never expose stack traces, tokens or upstream internals.
     return jsonResponse(
       { ok: false, error: 'internal_error', message: 'Unexpected worker error.' },
@@ -2379,6 +2588,16 @@ export async function runScheduledWarmup(env: Env): Promise<WarmupStepResult[]> 
   await run(`/v1/repos/${encodeURIComponent(config.feRepo)}/releases?refresh=1`);
   await run(`/v1/repos/${encodeURIComponent(config.atlasRepo)}/issues?refresh=1`);
   await run(`/v1/repos/${encodeURIComponent(config.feRepo)}/issues?refresh=1`);
+
+  // v4.8 Phase B: bounded cloud-backup cleanup on the dedicated BACKUP_DB.
+  const backupDb = getBackupDb(env);
+  if (backupDb) {
+    try {
+      await runBackupCleanup(backupDb);
+    } catch {
+      // Cleanup must never break the hourly warm-up or other cron work.
+    }
+  }
   return results;
 }
 
