@@ -147,21 +147,21 @@ function mapChars(text: string, table: Record<string, string>): string {
 
 const LETTER_CHAR_RE = /^\p{L}$/u;
 
-/**
- * Applies leet substitutions contextually so normal punctuation (e.g. a
- * trailing "!!") is not folded into letters: digits always fold, symbols only
- * when adjacent to letters ("sh!t" -> "shit", "m0ck" -> "mock").
- */
-function applyLeet(text: string): string {
-  const chars = [...text];
+const LEET_TOKEN_RE = /[\p{L}\p{N}@$!|+]+/gu;
+
+function applyLeetToken(token: string): string {
+  const chars = [...token];
   const isLetter = (ch: string | undefined) => typeof ch === 'string' && LETTER_CHAR_RE.test(ch);
+  // Digits only fold inside tokens that also contain a letter. Pure numeric
+  // values ("455", "8008", "7175") must never become words like "ass"/"boob"/"tits".
+  const hasLetter = chars.some((ch) => isLetter(ch));
   let out = '';
   for (let i = 0; i < chars.length; i += 1) {
     const ch = chars[i];
     const prev = chars[i - 1];
     const next = chars[i + 1];
     if (ch >= '0' && ch <= '9') {
-      out += LEET[ch] ?? ch;
+      out += hasLetter ? (LEET[ch] ?? ch) : ch;
     } else if (ch === '@' || ch === '$') {
       out += isLetter(next) ? (LEET[ch] ?? ch) : ch;
     } else if (ch === '!' || ch === '|' || ch === '+') {
@@ -171,6 +171,16 @@ function applyLeet(text: string): string {
     }
   }
   return out;
+}
+
+/**
+ * Applies leet substitutions contextually so normal punctuation (e.g. a
+ * trailing "!!") is not folded into letters and pure numbers stay numbers:
+ * digits fold only in tokens containing a letter ("m0ck" -> "mock",
+ * "a55" -> "ass"), symbols only when adjacent to letters ("sh!t" -> "shit").
+ */
+function applyLeet(text: string): string {
+  return text.replace(LEET_TOKEN_RE, applyLeetToken);
 }
 
 /** Plain normalized text for heuristics (keeps punctuation/emoji/@). */
@@ -312,7 +322,12 @@ function collapsePhrases(phrase: string): string {
 const LINK_RE =
   /https?:\/\/[^\s<>"'`]+|\bwww\.[^\s<>"'`]+|(?<![a-z0-9@._-])(?:[a-z0-9-]+\.)+(?:com|net|org|io|gg|xyz|info|biz|ru|cn|uk|de|fr|jp|link|site|online|store|shop|me|tv|co|app|dev|club|top|live|fun|icu|vip|pro|cc|ws|tk|ml|ga|cf|gq)(?:\/[^\s<>"'`]*)?/gi;
 const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi;
-const PHONE_CANDIDATE_RE = /(?:\+?\d{1,3}[\s().-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?!\d)/g;
+// Phone-like structure only: international + prefixes, parenthesized area codes,
+// 3-3-4 NANP-style groups (optional leading 1), or contiguous 10-15 digit numbers.
+// Deliberately does NOT match arbitrary hyphenated numeric ranges/triples like
+// "100-200-300" or "500-1000-2000".
+const PHONE_CANDIDATE_RE =
+  /(?<![\d])(?:\+\d(?:[\s().-]{0,2}\d){9,14}|\(\d{2,4}\)[\s.-]?\d{3,4}[\s.-]?\d{4}|(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}|\d{10,15})(?!\d)/g;
 const SOCIAL_HANDLE_RE = /(?<![a-z0-9._%+-])@[a-z0-9_]{3,30}\b/gi;
 const SOCIAL_PLATFORM_RE =
   /\b(?:discord\.gg|discord(?:app)?\.com\/invite|t\.me|telegram\.me|instagram\.com|twitter\.com|x\.com|reddit\.com\/(?:user|u)|wa\.me|snapchat\.com|tiktok\.com)\b/gi;
@@ -347,7 +362,7 @@ function countPhoneNumbers(plain: string): number {
   let match: RegExpExecArray | null;
   while ((match = matcher.exec(plain)) !== null) {
     const digits = match[0].replace(/\D/g, '');
-    if (digits.length >= 9 && digits.length <= 15) count += 1;
+    if (digits.length >= 10 && digits.length <= 15) count += 1;
     if (match.index === matcher.lastIndex) matcher.lastIndex += 1;
     if (count > 1000) break;
   }

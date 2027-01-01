@@ -337,6 +337,7 @@ export interface TurnstileResult {
 }
 
 const TURNSTILE_ERROR_CODE_RE = /^[a-z0-9_-]{1,64}$/;
+const TURNSTILE_VERIFY_TIMEOUT_MS = 8000;
 
 /** Filters siteverify error codes to a small safe allowlist alphabet before returning/logging. */
 export function sanitizeTurnstileErrorCodes(raw: unknown): string[] {
@@ -375,6 +376,8 @@ export async function verifyTurnstileToken(
   form.set('secret', secret);
   form.set('response', trimmed);
   if (remoteIp && remoteIp !== '0.0.0.0') form.set('remoteip', remoteIp);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TURNSTILE_VERIFY_TIMEOUT_MS);
   try {
     const response = await fetch(TURNSTILE_VERIFY_URL, {
       method: 'POST',
@@ -383,6 +386,7 @@ export async function verifyTurnstileToken(
         Accept: 'application/json',
       },
       body: form.toString(),
+      signal: controller.signal,
     });
     if (!response.ok) {
       const errorCodes = [`http_${response.status}`];
@@ -408,6 +412,8 @@ export async function verifyTurnstileToken(
     const errorCodes = ['network_error'];
     logTurnstileFailure(errorCodes);
     return { ok: false, errorCodes };
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

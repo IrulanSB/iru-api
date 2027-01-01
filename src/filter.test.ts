@@ -28,10 +28,18 @@ describe('content filter normalization', () => {
 
   it('folds homoglyphs and common leet substitutions for lexical matching', () => {
     expect(normalizeLexicalText('m0ckb4dword')).toBe('mockbadword');
+    expect(normalizeLexicalText('a55')).toBe('ass');
     // Cyrillic lookalikes map onto Latin letters.
     expect(normalizeLexicalText('mосkbаdword')).toBe('mockbadword');
     expect(normalizeLexicalText('m\u043Eckb\u0430dword')).toContain('mockbadword');
     expect(normalizeLexicalText('z\u043Erptest')).toBe('zorptest');
+  });
+
+  it('does not fold pure numeric tokens into letters', () => {
+    expect(normalizeLexicalText('455 damage')).toBe('455 damage');
+    expect(normalizeLexicalText('8008 HP')).toBe('8008 hp');
+    expect(normalizeLexicalText('7175')).toBe('7175');
+    expect(normalizeLexicalText('1337')).toBe('1337');
   });
 
   it('parses the bundled lexicon asset with source/license metadata', () => {
@@ -77,6 +85,24 @@ describe('lexicon matching (synthetic entries only)', () => {
     const lexicon = buildLexicon(['ass']);
     expect(containsLexiconTerm('classic assistant pass', lexicon)).toBe(false);
     expect(containsLexiconTerm('what an ass move', lexicon)).toBe(true);
+  });
+
+  it('keeps letter-containing leet tokens matching while ignoring pure numeric collisions', () => {
+    const lexicon = buildLexicon(['test', 'ass']);
+    // "7357" previously folded to "test"; "t357" still contains a letter and matches.
+    expect(containsLexiconTerm('7357', lexicon)).toBe(false);
+    expect(containsLexiconTerm('t357', lexicon)).toBe(true);
+    expect(containsLexiconTerm('a55', lexicon)).toBe(true);
+    expect(containsLexiconTerm('455', lexicon)).toBe(false);
+
+    const numeric = filterContent(
+      'Tank takes 455 damage, has 8008 HP, and reaches 7175 speed; 1337 also fine.',
+    );
+    expect(numeric.reasonCodes).not.toContain('lexicon_match');
+    expect(numeric.reject).toBe(false);
+    expect(filterContent('455 damage').reasonCodes).not.toContain('lexicon_match');
+    expect(filterContent('8008 HP').reasonCodes).not.toContain('lexicon_match');
+    expect(filterContent('7175').reasonCodes).not.toContain('lexicon_match');
   });
 });
 
@@ -156,6 +182,45 @@ describe('heuristic checks', () => {
     });
     expect(spam.verdict).toBe('reject');
     expect(spam.reasonCodes).toContain('contact_spam');
+  });
+
+  it('does not treat numeric ranges/triples as phone numbers but still detects real phones', () => {
+    const ranges = filterContent(
+      'Boss HP tiers: 100-200-300 and 500-1000-2000, plus 1000-2000-3000 and 200-300-400.',
+      { lexicon: mockLexicon },
+    );
+    expect(ranges.stats.phones).toBe(0);
+    expect(ranges.verdict).toBe('clean');
+    expect(ranges.reasonCodes).not.toContain('contact_info');
+    expect(ranges.reasonCodes).not.toContain('contact_spam');
+
+    for (const text of [
+      'Call +1 (555) 123-4567 any time for questions.',
+      'Call 555-123-4567 any time for questions.',
+      'Call 5551234567 any time for questions.',
+      'Call (555) 123-4567 any time for questions.',
+      'Call 1-555-123-4567 any time for questions.',
+    ]) {
+      const phone = filterContent(text, { lexicon: mockLexicon });
+      expect(phone.stats.phones).toBe(1);
+      expect(phone.verdict).toBe('suspicious');
+      expect(phone.reasonCodes).toContain('contact_info');
+    }
+
+    const twoPhones = filterContent('Call 555-123-4567 or 555-987-6543 for questions.', {
+      lexicon: mockLexicon,
+    });
+    expect(twoPhones.stats.phones).toBe(2);
+    expect(twoPhones.verdict).toBe('suspicious');
+    expect(twoPhones.reasonCodes).not.toContain('contact_spam');
+
+    const threePhones = filterContent(
+      'Call 555-123-4567, 555-987-6543, or 555-111-2222 for questions.',
+      { lexicon: mockLexicon },
+    );
+    expect(threePhones.stats.phones).toBe(3);
+    expect(threePhones.verdict).toBe('reject');
+    expect(threePhones.reasonCodes).toContain('contact_spam');
   });
 
   it('flags fields longer than their configured limit', () => {
