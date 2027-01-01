@@ -46,6 +46,8 @@ export const BACKUP_LIMITS = {
   dailyWriteCredits: 200,
   dailySyncCalls: 2000,
   saveCreditCost: 8,
+  /** Discounted per-account cost when a put coalesces into the <=15-min version row. */
+  coalescedSaveCreditCost: 2,
   deleteCreditCost: 4,
   globalDailyWriteCredits: 60_000,
   globalSoftPauseBytes: 250 * 1024 * 1024,
@@ -75,6 +77,9 @@ export function publicBackupLimits(): Record<string, number> {
     maxMutationsPerSync: BACKUP_LIMITS.maxMutationsPerSync,
     dailyWriteCredits: BACKUP_LIMITS.dailyWriteCredits,
     dailySyncCalls: BACKUP_LIMITS.dailySyncCalls,
+    saveCreditCost: BACKUP_LIMITS.saveCreditCost,
+    coalescedSaveCreditCost: BACKUP_LIMITS.coalescedSaveCreditCost,
+    deleteCreditCost: BACKUP_LIMITS.deleteCreditCost,
   };
 }
 
@@ -102,6 +107,8 @@ export interface BackupBuildRow {
   updated_at: string;
   deleted_at: string | null;
   trash_expires_at: string | null;
+  /** Nullable canonical content hash (migration 0002); NULL rows are lazily hashed from JSON. */
+  content_hash?: string | null;
 }
 
 export interface BackupVersionRow {
@@ -610,6 +617,24 @@ export async function refundAccountCredits(
        WHERE user_id = ? AND day = ?`,
     )
     .bind(credits, new Date(nowMs).toISOString(), userId, today)
+    .run();
+}
+
+/** Refunds previously reserved global write credits (used if a race failure writes nothing). */
+export async function refundGlobalCredits(
+  db: D1DatabaseLike,
+  credits: number,
+  nowMs: number,
+): Promise<void> {
+  if (credits <= 0) return;
+  const today = utcDayFrom(nowMs);
+  await db
+    .prepare(
+      `UPDATE backup_meta
+       SET daily_write_credits = MAX(0, daily_write_credits - ?), updated_at = ?
+       WHERE id = 1 AND day = ?`,
+    )
+    .bind(credits, new Date(nowMs).toISOString(), today)
     .run();
 }
 

@@ -18,7 +18,7 @@ import {
   type AccountsContext,
   type PublicUser,
 } from './accounts';
-import { readJsonBody } from './atlas';
+import { readJsonBody, sha256Hex, stableStringify } from './atlas';
 import { isRecord, jsonResponse, type D1DatabaseLike } from './core';
 import {
   BACKUP_LIMITS,
@@ -37,9 +37,9 @@ import {
   loadBackupMeta,
   maybeMigrateLegacyBuilds,
   publicBackupLimits,
-  recomputeAccountCounters,
   recomputeGlobalTotals,
   refundAccountCredits,
+  refundGlobalCredits,
   resetsAtIso,
   retryAfterSeconds,
   utf8Bytes,
@@ -68,7 +68,7 @@ export const MUTATION_OPS = ['put', 'delete', 'restore', 'purge'] as const;
 export type MutationOp = (typeof MUTATION_OPS)[number];
 
 const BUILD_COLUMNS =
-  'user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes, created_at, updated_at, deleted_at, trash_expires_at';
+  'user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes, created_at, updated_at, deleted_at, trash_expires_at, content_hash';
 
 const CLEANUP_LIMITS = {
   mutationsDelete: 500,
@@ -358,6 +358,60 @@ export async function precheckBackupQuotas(
 }
 
 // ---------------------------------------------------------------------------
+// Canonical content hash (migration 0002; shared by all clients)
+// ---------------------------------------------------------------------------
+
+function parseStoredJson(raw: string, fallback: unknown): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Canonical backup content hash, stable across clients:
+ *   sha256_hex(UTF-8(stableStringify([normalizedTitle, build, meta])))
+ * `stableStringify` (src/atlas.ts) recursively sorts object keys by UTF-16
+ * code unit, preserves array order, JSON-escapes strings and maps non-finite
+ * numbers to null. `build`/`meta` are the parsed JSON objects (meta defaults
+ * to `{}`), and the title is the normalized title that is stored server-side.
+ */
+export async function backupContentHash(
+  title: string,
+  build: unknown,
+  meta: unknown,
+): Promise<string> {
+  return sha256Hex(stableStringify([title, build, meta]));
+}
+
+/** Hash a stored row from its JSON columns (used to lazily hash legacy rows). */
+export async function backupStoredContentHash(
+  title: string,
+  buildJson: string,
+  metaJson: string,
+): Promise<string> {
+  return backupContentHash(
+    title,
+    parseStoredJson(buildJson, null),
+    parseStoredJson(metaJson, {}),
+  );
+}
+
+/**
+ * Returns the persisted hash, or lazily computes it from the stored JSON for
+ * rows migrated before 0002 (NULL content_hash). Never writes to D1.
+ */
+export async function backupRowContentHash(
+  row: Pick<BackupBuildRow, 'title' | 'build_json' | 'meta_json' | 'content_hash'>,
+): Promise<string> {
+  if (typeof row.content_hash === 'string' && row.content_hash.length === 64) {
+    return row.content_hash;
+  }
+  return backupStoredContentHash(row.title, row.build_json, row.meta_json);
+}
+
+// ---------------------------------------------------------------------------
 // Low-level row helpers
 // ---------------------------------------------------------------------------
 
@@ -618,12 +672,14 @@ async function recordVersionSnapshot(
 
 async function finalizeUsage(
   db: D1DatabaseLike,
-  userId: string,
+  _userId: string,
   delta: { activeBytes: number; versionsBytes: number; trashBytes: number; rows: number },
   nowIso: string,
 ): Promise<void> {
+  // Hot-path writes no longer recompute the unused backup_accounts cached
+  // counters (usage is always computed from actual rows; guards use limits
+  // checks / real sums). recomputeAccountCounters stays for lazy migration.
   await adjustGlobalCounters(db, delta, nowIso);
-  await recomputeAccountCounters(db, userId, nowIso);
 }
 
 async function trimUserTombstones(
@@ -669,6 +725,10 @@ export interface PutOk {
   ok: true;
   created: boolean;
   item: PublicBuildItemLike;
+  /** True when the active row already has identical canonical content (no D1 writes, 0 credits). */
+  unchanged?: boolean;
+  /** True when the update coalesced into the <=15-minute version snapshot (2 credits vs 8). */
+  coalesced?: boolean;
 }
 export type PutResult = PutOk | CoreFailure;
 
@@ -684,10 +744,19 @@ export async function applyPutCore(
   const metaBytes = v.metaBytes;
   const buildBytes = v.sizeBytes;
   const totalBytes = v.totalBytes;
+  const newHash = await backupContentHash(v.title, v.build, v.meta);
 
   if (baseVersion === null) {
     const existing = await loadBackupBuild(db, userId, id);
     if (existing) {
+      if (existing.deleted_at === null && (await backupRowContentHash(existing)) === newHash) {
+        return {
+          ok: true,
+          created: false,
+          unchanged: true,
+          item: backupItemFromRow(existing),
+        };
+      }
       return {
         ok: false,
         status: 409,
@@ -707,9 +776,9 @@ export async function applyPutCore(
       .prepare(
         `INSERT OR IGNORE INTO backup_builds (
            user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes,
-           created_at, updated_at, deleted_at, trash_expires_at
+           created_at, updated_at, deleted_at, trash_expires_at, content_hash
          )
-         SELECT ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL, NULL
+         SELECT ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL, NULL, ?
          WHERE (SELECT COUNT(*) FROM backup_builds WHERE user_id = ? AND deleted_at IS NULL) < ?
            AND (SELECT COALESCE(SUM(build_bytes + meta_bytes), 0) FROM backup_builds WHERE user_id = ? AND deleted_at IS NULL) + ? <= ?`,
       )
@@ -723,6 +792,7 @@ export async function applyPutCore(
         metaBytes,
         nowIso,
         nowIso,
+        newHash,
         userId,
         BACKUP_LIMITS.maxActiveBuilds,
         userId,
@@ -797,7 +867,24 @@ export async function applyPutCore(
   if (!existing) {
     return { ok: false, status: 404, error: 'build_not_found', message: 'Build not found.', extra: {} };
   }
-  if (existing.deleted_at !== null || Number(existing.version) !== baseVersion) {
+  if (existing.deleted_at !== null) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'version_conflict',
+      message: 'Build version conflict; merge with the server copy and retry.',
+      extra: { server: backupItemFromRow(existing) },
+    };
+  }
+  if ((await backupRowContentHash(existing)) === newHash) {
+    return {
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: backupItemFromRow(existing),
+    };
+  }
+  if (Number(existing.version) !== baseVersion) {
     return {
       ok: false,
       status: 409,
@@ -820,7 +907,7 @@ export async function applyPutCore(
   const update = await db
     .prepare(
       `UPDATE backup_builds
-       SET title = ?, build_json = ?, meta_json = ?, version = ?, build_bytes = ?, meta_bytes = ?, updated_at = ?
+       SET title = ?, build_json = ?, meta_json = ?, version = ?, build_bytes = ?, meta_bytes = ?, updated_at = ?, content_hash = ?
        WHERE user_id = ? AND id = ? AND version = ? AND deleted_at IS NULL
          AND (SELECT COALESCE(SUM(build_bytes + meta_bytes), 0) FROM backup_builds
               WHERE user_id = ? AND deleted_at IS NULL AND id != ?) + ? <= ?`,
@@ -833,6 +920,7 @@ export async function applyPutCore(
       buildBytes,
       metaBytes,
       nowIso,
+      newHash,
       userId,
       id,
       baseVersion,
@@ -878,7 +966,7 @@ export async function applyPutCore(
     await db
       .prepare(
         `UPDATE backup_builds
-         SET title = ?, build_json = ?, meta_json = ?, version = ?, build_bytes = ?, meta_bytes = ?, updated_at = ?
+         SET title = ?, build_json = ?, meta_json = ?, version = ?, build_bytes = ?, meta_bytes = ?, updated_at = ?, content_hash = ?
          WHERE user_id = ? AND id = ? AND version = ?`,
       )
       .bind(
@@ -889,6 +977,7 @@ export async function applyPutCore(
         existing.build_bytes,
         existing.meta_bytes,
         existing.updated_at,
+        existing.content_hash ?? null,
         userId,
         id,
         newVersion,
@@ -911,7 +1000,7 @@ export async function applyPutCore(
   if (!row) {
     return { ok: false, status: 500, error: 'internal_error', message: 'Build could not be loaded.', extra: {} };
   }
-  return { ok: true, created: false, item: backupItemFromRow(row) };
+  return { ok: true, created: false, coalesced: snapshot.coalesced, item: backupItemFromRow(row) };
 }
 
 export interface DeleteOk {
@@ -956,7 +1045,7 @@ export async function applyDeleteCore(
   const update = await db
     .prepare(
       `UPDATE backup_builds
-       SET deleted_at = ?, updated_at = ?, trash_expires_at = ?, version = version + 1
+       SET deleted_at = ?, updated_at = ?, trash_expires_at = ?, version = version + 1, content_hash = NULL
        WHERE user_id = ? AND id = ? AND version = ? AND deleted_at IS NULL
          AND (SELECT COALESCE(SUM(build_bytes + meta_bytes), 0) FROM backup_builds
               WHERE user_id = ? AND deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL) + ? <= ?`,
@@ -1048,7 +1137,7 @@ export async function applyPurgeCore(
   const update = await db
     .prepare(
       `UPDATE backup_builds
-       SET build_json = 'null', meta_json = 'null', build_bytes = 0, meta_bytes = 0, trash_expires_at = NULL
+       SET build_json = 'null', meta_json = 'null', build_bytes = 0, meta_bytes = 0, trash_expires_at = NULL, content_hash = NULL
        WHERE user_id = ? AND id = ? AND deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL`,
     )
     .bind(userId, id)
@@ -1152,6 +1241,7 @@ export async function applyRestoreCore(
     }
     const rowTotal = Number(row.build_bytes) + Number(row.meta_bytes);
     const newVersion = Number(row.version) + 1;
+    const restoredHash = await backupStoredContentHash(row.title, row.build_json, row.meta_json);
     const rows = await loadVersionMeta(db, userId, id);
     const versionsTotal = await loadVersionsTotal(db, userId);
     const plan = planVersionSnapshot(rows, versionsTotal, newVersion, rowTotal, true, nowMs);
@@ -1165,7 +1255,7 @@ export async function applyRestoreCore(
     const update = await db
       .prepare(
         `UPDATE backup_builds
-         SET deleted_at = NULL, trash_expires_at = NULL, version = ?, updated_at = ?
+         SET deleted_at = NULL, trash_expires_at = NULL, version = ?, updated_at = ?, content_hash = ?
          WHERE user_id = ? AND id = ? AND version = ? AND deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL
            AND (SELECT COUNT(*) FROM backup_builds WHERE user_id = ? AND deleted_at IS NULL) < ?
            AND (SELECT COALESCE(SUM(build_bytes + meta_bytes), 0) FROM backup_builds WHERE user_id = ? AND deleted_at IS NULL) + ? <= ?`,
@@ -1173,6 +1263,7 @@ export async function applyRestoreCore(
       .bind(
         newVersion,
         nowIso,
+        restoredHash,
         userId,
         id,
         row.version,
@@ -1229,10 +1320,19 @@ export async function applyRestoreCore(
       await db
         .prepare(
           `UPDATE backup_builds
-           SET deleted_at = ?, trash_expires_at = ?, version = ?, updated_at = ?
+           SET deleted_at = ?, trash_expires_at = ?, version = ?, updated_at = ?, content_hash = ?
            WHERE user_id = ? AND id = ? AND version = ? AND deleted_at IS NULL`,
         )
-        .bind(row.deleted_at, row.trash_expires_at, row.version, row.updated_at, userId, id, newVersion)
+        .bind(
+          row.deleted_at,
+          row.trash_expires_at,
+          row.version,
+          row.updated_at,
+          row.content_hash ?? null,
+          userId,
+          id,
+          newVersion,
+        )
         .run();
       return snapshot;
     }
@@ -1304,6 +1404,11 @@ export async function applyRestoreCore(
   const oldTotal = Number(row.build_bytes) + Number(row.meta_bytes);
   const newTotal = Number(versionRow.build_bytes) + Number(versionRow.meta_bytes);
   const newVersion = Number(row.version) + 1;
+  const restoredHash = await backupStoredContentHash(
+    versionRow.title,
+    versionRow.build_json,
+    versionRow.meta_json,
+  );
   const rows = await loadVersionMeta(db, userId, id);
   const versionsTotal = await loadVersionsTotal(db, userId);
   const plan = planVersionSnapshot(rows, versionsTotal, newVersion, newTotal, true, nowMs);
@@ -1315,7 +1420,7 @@ export async function applyRestoreCore(
   const update = await db
     .prepare(
       `UPDATE backup_builds
-       SET title = ?, build_json = ?, meta_json = ?, build_bytes = ?, meta_bytes = ?, version = ?, updated_at = ?
+       SET title = ?, build_json = ?, meta_json = ?, build_bytes = ?, meta_bytes = ?, version = ?, updated_at = ?, content_hash = ?
        WHERE user_id = ? AND id = ? AND version = ? AND deleted_at IS NULL
          AND (SELECT COALESCE(SUM(build_bytes + meta_bytes), 0) FROM backup_builds
               WHERE user_id = ? AND deleted_at IS NULL AND id != ?) + ? <= ?`,
@@ -1328,6 +1433,7 @@ export async function applyRestoreCore(
       versionRow.meta_bytes,
       newVersion,
       nowIso,
+      restoredHash,
       userId,
       id,
       params.baseVersion,
@@ -1372,7 +1478,7 @@ export async function applyRestoreCore(
     await db
       .prepare(
         `UPDATE backup_builds
-         SET title = ?, build_json = ?, meta_json = ?, build_bytes = ?, meta_bytes = ?, version = ?, updated_at = ?
+         SET title = ?, build_json = ?, meta_json = ?, build_bytes = ?, meta_bytes = ?, version = ?, updated_at = ?, content_hash = ?
          WHERE user_id = ? AND id = ? AND version = ?`,
       )
       .bind(
@@ -1383,6 +1489,7 @@ export async function applyRestoreCore(
         row.meta_bytes,
         row.version,
         row.updated_at,
+        row.content_hash ?? null,
         userId,
         id,
         newVersion,
@@ -1569,6 +1676,8 @@ export interface MutationResult extends MutationResultBase {
   usage?: BackupUsage;
   scope?: string;
   created?: boolean;
+  unchanged?: boolean;
+  coalesced?: boolean;
   alreadyDeleted?: boolean;
   alreadyPurged?: boolean;
   purged?: boolean;
@@ -1715,10 +1824,37 @@ function validateMutationShape(clientId: string, raw: Record<string, unknown>): 
   return { ok: true, op: 'purge', buildId };
 }
 
-function mutationCreditCost(op: MutationOp): number {
-  return op === 'put' || op === 'restore'
-    ? BACKUP_LIMITS.saveCreditCost
-    : BACKUP_LIMITS.deleteCreditCost;
+/**
+ * Actual per-account / global credit cost of an applied mutation result.
+ * Global credits stay at the full write weight (save=8, delete=4) while the
+ * per-account cost discounts coalesced updates (2) and no-op writes (0).
+ */
+function mutationActualCosts(
+  op: MutationOp,
+  result: MutationResult,
+): { account: number; global: number } {
+  if (!result.ok) return { account: 0, global: 0 };
+  if (op === 'put') {
+    if (result.unchanged === true) return { account: 0, global: 0 };
+    if (result.coalesced === true) {
+      return {
+        account: BACKUP_LIMITS.coalescedSaveCreditCost,
+        global: BACKUP_LIMITS.saveCreditCost,
+      };
+    }
+    return { account: BACKUP_LIMITS.saveCreditCost, global: BACKUP_LIMITS.saveCreditCost };
+  }
+  if (op === 'delete') {
+    return result.alreadyDeleted === true
+      ? { account: 0, global: 0 }
+      : { account: BACKUP_LIMITS.deleteCreditCost, global: BACKUP_LIMITS.deleteCreditCost };
+  }
+  if (op === 'restore') {
+    return { account: BACKUP_LIMITS.saveCreditCost, global: BACKUP_LIMITS.saveCreditCost };
+  }
+  return result.alreadyPurged === true
+    ? { account: 0, global: 0 }
+    : { account: BACKUP_LIMITS.deleteCreditCost, global: BACKUP_LIMITS.deleteCreditCost };
 }
 
 async function storeMutationResult(
@@ -1786,9 +1922,23 @@ type PlannedMutation =
       clientId: string;
       op: MutationOp;
       buildId: string;
-      cost: number;
+      reservedAccount: number;
+      reservedGlobal: number;
       mutation: ValidatedMutation & { ok: true };
     };
+
+interface PlanBuildState {
+  deletedAt: string | null;
+  trashExpiresAt: string | null;
+  version: number;
+  /** Canonical content hash, or null when unknown (conservatively forces a write estimate). */
+  contentHash: string | null;
+}
+
+interface PlanVersionLatest {
+  version: number;
+  updated_at: string;
+}
 
 export async function handleBackupSync(
   request: Request,
@@ -1869,7 +2019,6 @@ export async function handleBackupSync(
 
     const planned: PlannedMutation[] = [];
     const seenIndex = new Map<string, number>();
-    let totalCredits = 0;
     for (let i = 0; i < rawMutations.length; i += 1) {
       const raw = rawMutations[i];
       if (!isRecord(raw)) {
@@ -1922,41 +2071,209 @@ export async function handleBackupSync(
         });
         continue;
       }
-      const cost = mutationCreditCost(validated.op);
-      totalCredits += cost;
       planned.push({
         kind: 'mutation',
         clientId,
         op: validated.op,
         buildId: validated.buildId,
-        cost,
+        reservedAccount: 0,
+        reservedGlobal: 0,
         mutation: validated,
       });
     }
 
-    // Per-account sync call budget (2000/day).
-    const syncCall = await consumeAccountBudget(db, userId, { syncCalls: 1 }, nowMs);
-    if (!syncCall.ok) {
-      return budgetExceededResponse(ctx, db, userId, nowMs, 'sync_calls', syncCall.daily);
+    // Pre-plan credit reservations from current rows (with a sequential
+    // projection for repeated build ids inside one batch). Only predicted
+    // writes are reserved; no-op hash matches and already-deleted/purged or
+    // failing states reserve 0. Actual outcomes reconcile after applying.
+    const planBuildIds = new Set<string>();
+    for (const item of planned) {
+      if (item.kind === 'mutation') planBuildIds.add(item.buildId);
+    }
+    const planStates = new Map<string, PlanBuildState | null>();
+    const planLatestVersion = new Map<string, PlanVersionLatest>();
+    const planVersionNumbers = new Map<string, Set<number>>();
+    if (planBuildIds.size > 0) {
+      const ids = [...planBuildIds];
+      const ph = ids.map(() => '?').join(', ');
+      const rowRes = await db
+        .prepare(`SELECT ${BUILD_COLUMNS} FROM backup_builds WHERE user_id = ? AND id IN (${ph})`)
+        .bind(userId, ...ids)
+        .all<BackupBuildRow>();
+      const rowById = new Map<string, BackupBuildRow>();
+      for (const row of Array.isArray(rowRes.results) ? rowRes.results : []) rowById.set(row.id, row);
+      const verRes = await db
+        .prepare(
+          `SELECT build_id, version, updated_at FROM backup_versions
+           WHERE user_id = ? AND build_id IN (${ph}) ORDER BY build_id ASC, version DESC`,
+        )
+        .bind(userId, ...ids)
+        .all<{ build_id: string; version: number; updated_at: string }>();
+      for (const v of Array.isArray(verRes.results) ? verRes.results : []) {
+        const versionNum = Number(v.version);
+        if (!planLatestVersion.has(v.build_id)) {
+          planLatestVersion.set(v.build_id, { version: versionNum, updated_at: v.updated_at });
+        }
+        let set = planVersionNumbers.get(v.build_id);
+        if (!set) {
+          set = new Set<number>();
+          planVersionNumbers.set(v.build_id, set);
+        }
+        set.add(versionNum);
+      }
+      for (const id of ids) {
+        const row = rowById.get(id);
+        if (!row) {
+          planStates.set(id, null);
+          continue;
+        }
+        planStates.set(id, {
+          deletedAt: row.deleted_at,
+          trashExpiresAt: row.trash_expires_at,
+          version: Number(row.version),
+          contentHash:
+            row.deleted_at === null || row.trash_expires_at !== null
+              ? await backupRowContentHash(row)
+              : null,
+        });
+      }
     }
 
-    if (totalCredits > 0) {
+    let totalAccountCredits = 0;
+    let totalGlobalCredits = 0;
+    const addPlanVersion = (buildId: string, version: number) => {
+      planLatestVersion.set(buildId, { version, updated_at: nowIso });
+      let set = planVersionNumbers.get(buildId);
+      if (!set) {
+        set = new Set<number>();
+        planVersionNumbers.set(buildId, set);
+      }
+      set.add(version);
+    };
+    for (const item of planned) {
+      if (item.kind !== 'mutation') continue;
+      const m = item.mutation;
+      const state = planStates.get(item.buildId) ?? null;
+      let account = 0;
+      let global = 0;
+      if (m.op === 'put') {
+        const newHash = await backupContentHash(m.input.title, m.input.build, m.input.meta);
+        if (state === null) {
+          if (m.baseVersion === null) {
+            account = BACKUP_LIMITS.saveCreditCost;
+            global = BACKUP_LIMITS.saveCreditCost;
+            planStates.set(item.buildId, {
+              deletedAt: null,
+              trashExpiresAt: null,
+              version: 1,
+              contentHash: newHash,
+            });
+            addPlanVersion(item.buildId, 1);
+          }
+        } else if (state.deletedAt !== null) {
+          // 409 conflict (PUT cannot resurrect trashed/tombstoned ids).
+        } else if (state.contentHash !== null && state.contentHash === newHash) {
+          // Identical active content: no-op, 0 credits and 0 D1 writes.
+        } else if (m.baseVersion === null || state.version !== m.baseVersion) {
+          // 409 conflict (create-existing or stale baseVersion).
+        } else {
+          const latest = planLatestVersion.get(item.buildId);
+          const latestMs = latest ? Date.parse(latest.updated_at) : NaN;
+          const coalesce =
+            latest !== undefined &&
+            latest.version === state.version &&
+            Number.isFinite(latestMs) &&
+            nowMs - latestMs < VERSION_COALESCE_MS;
+          account = coalesce
+            ? BACKUP_LIMITS.coalescedSaveCreditCost
+            : BACKUP_LIMITS.saveCreditCost;
+          global = BACKUP_LIMITS.saveCreditCost;
+          state.version += 1;
+          state.contentHash = newHash;
+          addPlanVersion(item.buildId, state.version);
+        }
+      } else if (m.op === 'delete') {
+        if (
+          state !== null &&
+          state.deletedAt === null &&
+          (m.baseVersion === null || state.version === m.baseVersion)
+        ) {
+          account = BACKUP_LIMITS.deleteCreditCost;
+          global = BACKUP_LIMITS.deleteCreditCost;
+          state.deletedAt = nowIso;
+          state.trashExpiresAt = new Date(nowMs + TRASH_RETENTION_MS).toISOString();
+          state.version += 1;
+        }
+      } else if (m.op === 'restore') {
+        if (state !== null) {
+          if (m.fromTrash) {
+            if (
+              state.deletedAt !== null &&
+              state.trashExpiresAt !== null &&
+              state.trashExpiresAt > nowIso &&
+              state.version === m.baseVersion
+            ) {
+              account = BACKUP_LIMITS.saveCreditCost;
+              global = BACKUP_LIMITS.saveCreditCost;
+              state.deletedAt = null;
+              state.trashExpiresAt = null;
+              state.version += 1;
+              addPlanVersion(item.buildId, state.version);
+            }
+          } else if (
+            state.deletedAt === null &&
+            state.version === m.baseVersion &&
+            m.version !== null &&
+            planVersionNumbers.get(item.buildId)?.has(m.version) === true
+          ) {
+            account = BACKUP_LIMITS.saveCreditCost;
+            global = BACKUP_LIMITS.saveCreditCost;
+            state.version += 1;
+            // Restored content hash is not projected; force a conservative estimate.
+            state.contentHash = null;
+            addPlanVersion(item.buildId, state.version);
+          }
+        }
+      } else if (state !== null && state.deletedAt !== null && state.trashExpiresAt !== null) {
+        account = BACKUP_LIMITS.deleteCreditCost;
+        global = BACKUP_LIMITS.deleteCreditCost;
+        state.trashExpiresAt = null;
+        state.contentHash = null;
+      }
+      item.reservedAccount = account;
+      item.reservedGlobal = global;
+      totalAccountCredits += account;
+      totalGlobalCredits += global;
+    }
+
+    // Check the global guard before charging when the batch will write, then
+    // charge sync call + per-account credits in ONE guarded UPDATE.
+    if (totalGlobalCredits > 0) {
       const globalStatus = (await getBackupGlobalStatus(db, nowMs)).status;
       if (!globalStatus.ok) {
         return pausedResponse(ctx, db, userId, nowMs, globalStatus);
       }
-      const accountCharge = await consumeAccountBudget(db, userId, { credits: totalCredits }, nowMs);
-      if (!accountCharge.ok) {
-        return budgetExceededResponse(ctx, db, userId, nowMs, accountCharge.reason, accountCharge.daily);
-      }
-      const globalCharge = await consumeGlobalWriteBudget(db, { credits: totalCredits }, nowMs);
+    }
+    const syncCall = await consumeAccountBudget(
+      db,
+      userId,
+      { syncCalls: 1, credits: totalAccountCredits },
+      nowMs,
+    );
+    if (!syncCall.ok) {
+      return budgetExceededResponse(ctx, db, userId, nowMs, syncCall.reason, syncCall.daily);
+    }
+    if (totalGlobalCredits > 0) {
+      const globalCharge = await consumeGlobalWriteBudget(db, { credits: totalGlobalCredits }, nowMs);
       if (!globalCharge.ok) {
-        await refundAccountCredits(db, userId, totalCredits, nowMs);
+        await refundAccountCredits(db, userId, totalAccountCredits, nowMs);
         return pausedResponse(ctx, db, userId, nowMs, globalCharge.status);
       }
     }
 
     const results: MutationResult[] = new Array(rawMutations.length);
+    let actualAccountCredits = 0;
+    let actualGlobalCredits = 0;
     for (let i = 0; i < planned.length; i += 1) {
       const item = planned[i];
       if (item.kind === 'replay') {
@@ -1988,7 +2305,15 @@ export async function handleBackupSync(
       if (m.op === 'put') {
         const r = await applyPutCore(db, userId, m.buildId, m.input, m.baseVersion, nowIso);
         result = r.ok
-          ? { clientMutationId: item.clientId, status: 200, ok: true, item: r.item, created: r.created }
+          ? {
+              clientMutationId: item.clientId,
+              status: 200,
+              ok: true,
+              item: r.item,
+              created: r.created,
+              ...(r.unchanged === true ? { unchanged: true } : {}),
+              ...(r.coalesced === true ? { coalesced: true } : {}),
+            }
           : failureToMutationResult(item.clientId, r);
       } else if (m.op === 'delete') {
         const r = await applyDeleteCore(db, userId, m.buildId, m.baseVersion, nowIso);
@@ -2033,16 +2358,39 @@ export async function handleBackupSync(
           : failureToMutationResult(item.clientId, r);
       }
       results[i] = result;
-      await storeMutationResult(
-        db,
-        userId,
-        item.clientId,
-        item.op,
-        item.buildId,
-        result,
-        nowIso,
-        expiresIso,
-      );
+      const costs = mutationActualCosts(item.op, result);
+      actualAccountCredits += costs.account;
+      actualGlobalCredits += costs.global;
+      // No-op hash matches write no mutation-result row (idempotent replays
+      // still return the same unchanged result and stay free).
+      if (!(item.op === 'put' && result.ok && result.unchanged === true)) {
+        await storeMutationResult(
+          db,
+          userId,
+          item.clientId,
+          item.op,
+          item.buildId,
+          result,
+          nowIso,
+          expiresIso,
+        );
+      }
+    }
+
+    // Reconcile reserved credits with actual applied writes: refund account
+    // and/or global credits when predicted writes lost a race, failed, were
+    // no-ops or coalesced; best-effort extra charge if a race added a write.
+    const accountDelta = totalAccountCredits - actualAccountCredits;
+    if (accountDelta > 0) {
+      await refundAccountCredits(db, userId, accountDelta, nowMs);
+    } else if (accountDelta < 0) {
+      await consumeAccountBudget(db, userId, { credits: -accountDelta }, nowMs);
+    }
+    const globalDelta = totalGlobalCredits - actualGlobalCredits;
+    if (globalDelta > 0) {
+      await refundGlobalCredits(db, globalDelta, nowMs);
+    } else if (globalDelta < 0) {
+      await consumeGlobalWriteBudget(db, { credits: -globalDelta }, nowMs);
     }
 
     // Delta/snapshot read after applying the batch.
@@ -2369,6 +2717,11 @@ export async function handleBuildRestore(
       { version, fromTrash, baseVersion: body.baseVersion as number },
       nowIso,
     );
+    if (!restored.ok) {
+      // Non-writing failure (404/409/410/413): refund the reserved credits.
+      await refundAccountCredits(db, userId, BACKUP_LIMITS.saveCreditCost, nowMs);
+      await refundGlobalCredits(db, BACKUP_LIMITS.saveCreditCost, nowMs);
+    }
     const result: MutationResult = restored.ok
       ? {
           clientMutationId: clientId as string,
@@ -2528,7 +2881,15 @@ export async function handleTrashPurge(
     );
     if (rejected) return rejected;
     const purged = await applyPurgeCore(db, userId, id, nowIso);
-    if (!purged.ok) return legacyFailureResponse(ctx, purged);
+    if (!purged.ok) {
+      await refundAccountCredits(db, userId, BACKUP_LIMITS.deleteCreditCost, nowMs);
+      await refundGlobalCredits(db, BACKUP_LIMITS.deleteCreditCost, nowMs);
+      return legacyFailureResponse(ctx, purged);
+    }
+    if (purged.alreadyPurged) {
+      await refundAccountCredits(db, userId, BACKUP_LIMITS.deleteCreditCost, nowMs);
+      await refundGlobalCredits(db, BACKUP_LIMITS.deleteCreditCost, nowMs);
+    }
     return backupJson(ctx, {
       ok: true,
       purged: !purged.alreadyPurged,
@@ -2609,7 +2970,7 @@ export async function runBackupCleanup(
     const update = await backupDb
       .prepare(
         `UPDATE backup_builds
-         SET build_json = 'null', meta_json = 'null', build_bytes = 0, meta_bytes = 0, trash_expires_at = NULL
+         SET build_json = 'null', meta_json = 'null', build_bytes = 0, meta_bytes = 0, trash_expires_at = NULL, content_hash = NULL
          WHERE user_id = ? AND id = ? AND deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL`,
       )
       .bind(row.user_id, row.id)

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { handleRequest, runScheduledWarmup } from './index';
 import { SqliteD1 } from './test_d1';
-import { runBackupCleanup } from './backup';
+import { backupContentHash, backupStoredContentHash, runBackupCleanup } from './backup';
 import { BACKUP_LIMITS, BUILD_LIMITS, PBKDF2_ITERATIONS } from './accounts';
 import { sha256Hex } from './atlas';
 import type { D1DatabaseLike, Env } from './core';
@@ -13,7 +13,9 @@ const MIGRATION_SQL =
   '\n' +
   (fs.readFileSync('migrations/0002_accounts.sql', 'utf8') as string) +
   '\n' +
-  (fs.readFileSync('migrations_backup/0001_cloud_backup.sql', 'utf8') as string);
+  (fs.readFileSync('migrations_backup/0001_cloud_backup.sql', 'utf8') as string) +
+  '\n' +
+  (fs.readFileSync('migrations_backup/0002_backup_dedupe.sql', 'utf8') as string);
 
 const MAX_BUILD = BACKUP_LIMITS.maxBuildBytes;
 const MAX_META = BACKUP_LIMITS.maxMetaBytes;
@@ -213,6 +215,87 @@ function seedVersion(
 function setNow(iso: string) {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date(iso));
+}
+
+function recordingDb(db: SqliteD1): { d1: D1DatabaseLike; runs: string[] } {
+  const runs: string[] = [];
+  const make = (base: any, query: string): any => ({
+    bind: (...vals: unknown[]) => make(base.bind(...vals), query),
+    first: (columnName?: string) => base.first(columnName),
+    all: () => base.all(),
+    run: async () => {
+      runs.push(query.replace(/\s+/g, ' ').trim());
+      return base.run();
+    },
+  });
+  const d1 = {
+    prepare(query: string) {
+      return make((db as any).prepare(query), query);
+    },
+    batch(statements: unknown[]) {
+      return (db as any).batch(statements);
+    },
+    exec(query: string) {
+      return (db as any).exec(query);
+    },
+  } as unknown as D1DatabaseLike;
+  return { d1, runs };
+}
+
+/** Wraps BACKUP_DB so a competing writer inserts the target row just before applyPutCore's create. */
+function raceCreateDb(
+  db: SqliteD1,
+  userId: string,
+  targetIds: Set<string>,
+  nowIso: string,
+): { d1: D1DatabaseLike; injected: string[] } {
+  const injected: string[] = [];
+  const make = (query: string, base: any, params: unknown[]): any => ({
+    bind: (...vals: unknown[]) => make(query, base.bind(...vals), vals),
+    first: (columnName?: string) => base.first(columnName),
+    all: () => base.all(),
+    run: async () => {
+      if (
+        /INSERT OR IGNORE INTO backup_builds/i.test(query) &&
+        typeof params[1] === 'string' &&
+        targetIds.has(params[1]) &&
+        !injected.includes(params[1])
+      ) {
+        const targetId = params[1];
+        injected.push(targetId);
+        const raceBuild = { race: targetId };
+        db.raw
+          .prepare(
+            `INSERT INTO backup_builds (
+               user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes,
+               created_at, updated_at, deleted_at, trash_expires_at
+             ) VALUES (?, ?, ?, ?, '{}', 1, ?, 2, ?, ?, NULL, NULL)`,
+          )
+          .run(
+            userId,
+            targetId,
+            'Race winner',
+            JSON.stringify(raceBuild),
+            jsonBytes(raceBuild),
+            nowIso,
+            nowIso,
+          );
+      }
+      return base.run();
+    },
+  });
+  const d1 = {
+    prepare(query: string) {
+      return make(query, (db as any).prepare(query), []);
+    },
+    batch(statements: unknown[]) {
+      return (db as any).batch(statements);
+    },
+    exec(query: string) {
+      return (db as any).exec(query);
+    },
+  } as unknown as D1DatabaseLike;
+  return { d1, injected };
 }
 
 afterEach(() => {
@@ -1470,5 +1553,603 @@ describe('hourly backup cleanup (bounded)', () => {
     expect(meta.last_cleanup_at).toBeTruthy();
     const row: any = db.raw.prepare("SELECT COUNT(*) AS c FROM backup_mutations WHERE client_mutation_id = 'expired_mut'").get();
     expect(Number(row.c)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Dedupe + cheaper coalesced writes (migration 0002)
+// ---------------------------------------------------------------------------
+
+describe('cloud backup dedupe and cheaper coalesced writes', () => {
+  it('canonical content hash includes title+build+meta and is key-order stable', async () => {
+    const a = { z: [1, { b: 2, a: 1 }], a: 'x' };
+    const b = { a: 'x', z: [1, { a: 1, b: 2 }] };
+    const metaA = { b: 2, a: 1 };
+    const metaB = { a: 1, b: 2 };
+    expect(await backupContentHash('Dedupe', a, metaA)).toBe(
+      await backupContentHash('Dedupe', b, metaB),
+    );
+    expect(await backupStoredContentHash('Dedupe', JSON.stringify(b), JSON.stringify(metaB))).toBe(
+      await backupContentHash('Dedupe', a, metaA),
+    );
+    expect(await backupContentHash('Dedupe!', a, metaA)).not.toBe(
+      await backupContentHash('Dedupe', a, metaA),
+    );
+    expect(await backupContentHash('Dedupe', a, { a: 1, b: 3 })).not.toBe(
+      await backupContentHash('Dedupe', a, metaA),
+    );
+    expect(await backupContentHash('Dedupe', { a: 'y' }, metaA)).not.toBe(
+      await backupContentHash('Dedupe', a, metaA),
+    );
+  });
+
+  it('returns unchanged for identical active content with 0 credits and 0 mutation D1 writes', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const { token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const content = { z: [1, { b: 2, a: 1 }], a: 'x' };
+    const meta = { b: 2, a: 1 };
+    const created = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'create-1',
+          op: 'put',
+          buildId: 'dedupe_0001',
+          title: 'Dedupe',
+          build: content,
+          meta,
+        },
+      ],
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.daily.creditsUsed).toBe(8);
+    const storedHash = db.raw
+      .prepare("SELECT content_hash FROM backup_builds WHERE id = 'dedupe_0001'")
+      .get() as any;
+    expect(storedHash.content_hash).toBe(await backupContentHash('Dedupe', content, meta));
+    expect(String(storedHash.content_hash)).toMatch(/^[0-9a-f]{64}$/);
+
+    const rec = recordingDb(db);
+    const recEnv = makeEnv(db, { BACKUP_DB: rec.d1 });
+    const reorderedContent = { a: 'x', z: [1, { a: 1, b: 2 }] };
+    const reorderedMeta = { a: 1, b: 2 };
+    const noop = await sync(recEnv, token, {
+      mutations: [
+        {
+          clientMutationId: 'noop-1',
+          op: 'put',
+          buildId: 'dedupe_0001',
+          baseVersion: 1,
+          title: 'Dedupe',
+          build: reorderedContent,
+          meta: reorderedMeta,
+        },
+      ],
+    });
+    expect(noop.status).toBe(200);
+    expect(noop.json.results[0]).toMatchObject({
+      clientMutationId: 'noop-1',
+      status: 200,
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: { id: 'dedupe_0001', version: 1, title: 'Dedupe' },
+    });
+    expect(noop.json.daily.creditsUsed).toBe(8);
+    expect(noop.json.daily.syncCallsUsed).toBe(2);
+    const globalRow = db.raw
+      .prepare('SELECT daily_write_credits FROM backup_meta WHERE id = 1')
+      .get() as any;
+    expect(Number(globalRow.daily_write_credits)).toBe(8);
+    const mutationWrites = rec.runs.filter(
+      (q) =>
+        /^(INSERT|UPDATE|DELETE)/i.test(q) &&
+        /backup_(builds|versions|mutations)\b/.test(q),
+    );
+    expect(mutationWrites).toEqual([]);
+    const versions = await api(env, token, 'GET', '/v1/me/builds/dedupe_0001/versions');
+    expect(versions.json.items.map((i: any) => i.version)).toEqual([1]);
+    expect(versions.json.count).toBe(1);
+    const noopRow = db.raw
+      .prepare("SELECT COUNT(*) AS c FROM backup_mutations WHERE client_mutation_id = 'noop-1'")
+      .get() as any;
+    expect(Number(noopRow.c)).toBe(0);
+
+    // Replaying the un-stored no-op client id still recomputes for free.
+    const replay = await sync(recEnv, token, {
+      mutations: [
+        {
+          clientMutationId: 'noop-1',
+          op: 'put',
+          buildId: 'dedupe_0001',
+          baseVersion: 1,
+          title: 'Dedupe',
+          build: reorderedContent,
+          meta: reorderedMeta,
+        },
+      ],
+    });
+    expect(replay.json.results[0]).toMatchObject({ ok: true, unchanged: true, created: false });
+    expect(replay.json.daily.creditsUsed).toBe(8);
+
+    // Identical create-shaped retry (baseVersion null) also resolves to unchanged.
+    const noopCreate = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'noop-create-null',
+          op: 'put',
+          buildId: 'dedupe_0001',
+          title: 'Dedupe',
+          build: content,
+          meta,
+        },
+      ],
+    });
+    expect(noopCreate.json.results[0]).toMatchObject({
+      status: 200,
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: { version: 1 },
+    });
+    expect(noopCreate.json.daily.creditsUsed).toBe(8);
+  });
+
+  it('charges 8 for create, 2 for a coalesced update inside 15 minutes, then 8 for a new window (global full weight)', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const { token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const created = await sync(env, token, { mutations: [makePayload('build_0001', 'v1')] });
+    expect(created.json.daily.creditsUsed).toBe(8);
+    const globalCredits = () =>
+      Number(
+        (db.raw.prepare('SELECT daily_write_credits FROM backup_meta WHERE id = 1').get() as any)
+          .daily_write_credits,
+      );
+    expect(globalCredits()).toBe(8);
+
+    setNow(new Date(t0 + 5 * 60 * 1000).toISOString());
+    const coalesced = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'up-coalesce',
+          op: 'put',
+          buildId: 'build_0001',
+          baseVersion: 1,
+          title: 'Coalesce v2',
+          build: makeBuild('coalesce-v2'),
+        },
+      ],
+    });
+    expect(coalesced.status).toBe(200);
+    expect(coalesced.json.results[0]).toMatchObject({
+      status: 200,
+      ok: true,
+      created: false,
+      coalesced: true,
+      item: { id: 'build_0001', version: 2, title: 'Coalesce v2' },
+    });
+    expect(coalesced.json.daily.creditsUsed).toBe(10);
+    expect(coalesced.json.daily.creditsRemaining).toBe(190);
+    expect(globalCredits()).toBe(16);
+    let versions = await api(env, token, 'GET', '/v1/me/builds/build_0001/versions');
+    expect(versions.json.items.map((i: any) => i.version)).toEqual([2]);
+    expect(versions.json.count).toBe(1);
+
+    setNow(new Date(t0 + 25 * 60 * 1000).toISOString());
+    const fresh = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'up-new-window',
+          op: 'put',
+          buildId: 'build_0001',
+          baseVersion: 2,
+          title: 'Fresh v3',
+          build: makeBuild('fresh-v3'),
+        },
+      ],
+    });
+    expect(fresh.status).toBe(200);
+    expect(fresh.json.results[0]).toMatchObject({
+      status: 200,
+      ok: true,
+      created: false,
+      item: { id: 'build_0001', version: 3 },
+    });
+    expect(fresh.json.results[0].coalesced).toBeUndefined();
+    expect(fresh.json.daily.creditsUsed).toBe(18);
+    expect(globalCredits()).toBe(24);
+    versions = await api(env, token, 'GET', '/v1/me/builds/build_0001/versions');
+    expect(versions.json.items.map((i: any) => i.version)).toEqual([3, 2]);
+    expect(versions.json.count).toBe(2);
+
+    // No-op after coalesced updates stays free and keeps version 3.
+    const noop = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'noop-after-v3',
+          op: 'put',
+          buildId: 'build_0001',
+          baseVersion: 3,
+          title: 'Fresh v3',
+          build: makeBuild('fresh-v3'),
+        },
+      ],
+    });
+    expect(noop.json.results[0]).toMatchObject({ ok: true, unchanged: true, item: { version: 3 } });
+    expect(noop.json.daily.creditsUsed).toBe(18);
+    expect(globalCredits()).toBe(24);
+  });
+
+  it('charges 0 credits for failures, conflicts and already-deleted/purged states', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const { token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const created = await sync(env, token, { mutations: [makePayload('build_fail')] });
+    expect(created.json.daily.creditsUsed).toBe(8);
+    const globalCredits = () =>
+      Number(
+        (db.raw.prepare('SELECT daily_write_credits FROM backup_meta WHERE id = 1').get() as any)
+          .daily_write_credits,
+      );
+    expect(globalCredits()).toBe(8);
+
+    const failed = await sync(env, token, {
+      mutations: [
+        { clientMutationId: 'f-stale-put', op: 'put', buildId: 'build_fail', baseVersion: 9, title: 'Stale', build: makeBuild('stale') },
+        { clientMutationId: 'f-create-existing', op: 'put', buildId: 'build_fail', title: 'Dup', build: makeBuild('dup') },
+        { clientMutationId: 'f-stale-del', op: 'delete', buildId: 'build_fail', baseVersion: 9 },
+        { clientMutationId: 'f-stale-restore', op: 'restore', buildId: 'build_fail', version: 1, baseVersion: 9 },
+        { clientMutationId: 'f-purge-active', op: 'purge', buildId: 'build_fail' },
+        { clientMutationId: 'f-put-missing', op: 'put', buildId: 'missing_0001', baseVersion: 1, title: 'Missing', build: makeBuild('missing') },
+        { clientMutationId: 'f-del-missing', op: 'delete', buildId: 'missing_0001' },
+        { clientMutationId: 'f-restore-missing', op: 'restore', buildId: 'missing_0001', fromTrash: true, baseVersion: 1 },
+        { clientMutationId: 'f-purge-missing', op: 'purge', buildId: 'missing_0001' },
+        { clientMutationId: 'f-expired-version', op: 'restore', buildId: 'build_fail', version: 99, baseVersion: 1 },
+      ],
+    });
+    expect(failed.status).toBe(200);
+    expect(failed.json.results.map((r: any) => r.status)).toEqual([
+      409, 409, 409, 409, 409, 404, 404, 404, 404, 410,
+    ]);
+    expect(failed.json.daily.creditsUsed).toBe(8);
+    expect(globalCredits()).toBe(8);
+    expect(failed.json.items.find((i: any) => i.id === 'missing_0001')).toBeUndefined();
+
+    // Delete -> alreadyDeleted -> purge -> alreadyPurged -> alreadyDeleted tombstone all cost once.
+    const del = await sync(env, token, {
+      mutations: [{ clientMutationId: 'd1', op: 'delete', buildId: 'build_fail', baseVersion: 1 }],
+    });
+    expect(del.json.results[0]).toMatchObject({ status: 200, ok: true, alreadyDeleted: false });
+    expect(del.json.daily.creditsUsed).toBe(12);
+    const delAgain = await sync(env, token, {
+      mutations: [{ clientMutationId: 'd2', op: 'delete', buildId: 'build_fail', baseVersion: 2 }],
+    });
+    expect(delAgain.json.results[0]).toMatchObject({ status: 200, ok: true, alreadyDeleted: true });
+    expect(delAgain.json.daily.creditsUsed).toBe(12);
+    const purged = await sync(env, token, {
+      mutations: [{ clientMutationId: 'p1', op: 'purge', buildId: 'build_fail' }],
+    });
+    expect(purged.json.results[0]).toMatchObject({ status: 200, ok: true, purged: true, alreadyPurged: false });
+    expect(purged.json.daily.creditsUsed).toBe(16);
+    const purgedAgain = await sync(env, token, {
+      mutations: [{ clientMutationId: 'p2', op: 'purge', buildId: 'build_fail' }],
+    });
+    expect(purgedAgain.json.results[0]).toMatchObject({ status: 200, ok: true, purged: false, alreadyPurged: true });
+    expect(purgedAgain.json.daily.creditsUsed).toBe(16);
+    const delTomb = await sync(env, token, {
+      mutations: [{ clientMutationId: 'd3', op: 'delete', buildId: 'build_fail', baseVersion: 3 }],
+    });
+    expect(delTomb.json.results[0]).toMatchObject({ status: 200, ok: true, alreadyDeleted: true });
+    expect(delTomb.json.daily.creditsUsed).toBe(16);
+    expect(globalCredits()).toBe(16);
+  });
+
+  it('lazily hashes migrated rows with NULL content_hash without rewriting them on read/no-op', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const { userId, token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const build = makeBuild('lazy');
+    const meta = { k: 'v' };
+    const created = await sync(env, token, {
+      mutations: [
+        { clientMutationId: 'lazy-create', op: 'put', buildId: 'lazy_00001', title: 'Lazy', build, meta },
+      ],
+    });
+    expect(created.json.daily.creditsUsed).toBe(8);
+    db.raw
+      .prepare("UPDATE backup_builds SET content_hash = NULL WHERE user_id = ? AND id = 'lazy_00001'")
+      .run(userId);
+    const rec = recordingDb(db);
+    const recEnv = makeEnv(db, { BACKUP_DB: rec.d1 });
+    const reordered = {
+      party: [{ creatureId: 'creature_lazy' }],
+      specializationId: 'spec:cleric',
+      name: 'Build lazy',
+      id: 'local_lazy',
+    };
+    const noop = await sync(recEnv, token, {
+      mutations: [
+        {
+          clientMutationId: 'lazy-noop',
+          op: 'put',
+          buildId: 'lazy_00001',
+          baseVersion: 1,
+          title: 'Lazy',
+          build: reordered,
+          meta,
+        },
+      ],
+    });
+    expect(noop.json.results[0]).toMatchObject({
+      status: 200,
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: { id: 'lazy_00001', version: 1 },
+    });
+    expect(noop.json.daily.creditsUsed).toBe(8);
+    let row: any = db.raw
+      .prepare("SELECT content_hash, version FROM backup_builds WHERE id = 'lazy_00001'")
+      .get();
+    // Lazy hash computed from stored JSON in memory; no backfill write on no-op.
+    expect(row.content_hash).toBeNull();
+    expect(Number(row.version)).toBe(1);
+    expect(
+      rec.runs.filter((q) => /^(INSERT|UPDATE|DELETE)/i.test(q) && /backup_builds/.test(q)),
+    ).toEqual([]);
+
+    // Next real write persists the canonical hash.
+    setNow(new Date(t0 + 20 * 60 * 1000).toISOString());
+    const changedBuild = makeBuild('lazy-v2');
+    const updated = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'lazy-update',
+          op: 'put',
+          buildId: 'lazy_00001',
+          baseVersion: 1,
+          title: 'Lazy',
+          build: changedBuild,
+          meta,
+        },
+      ],
+    });
+    expect(updated.json.results[0]).toMatchObject({ status: 200, ok: true, item: { version: 2 } });
+    expect(updated.json.daily.creditsUsed).toBe(16);
+    row = db.raw
+      .prepare("SELECT content_hash, version FROM backup_builds WHERE id = 'lazy_00001'")
+      .get() as any;
+    expect(Number(row.version)).toBe(2);
+    expect(row.content_hash).toBe(await backupContentHash('Lazy', changedBuild, meta));
+  });
+
+  it('refunds account and global credits when a predicted write loses a race and writes nothing', async () => {
+    const db = makeD1();
+    const { userId, token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const nowIso = new Date(t0).toISOString();
+    const race = raceCreateDb(db, userId, new Set(['race_build_1', 'race_build_2']), nowIso);
+    const env = makeEnv(db, { BACKUP_DB: race.d1 });
+    const batch = await sync(env, token, {
+      mutations: [
+        { clientMutationId: 'race-1', op: 'put', buildId: 'race_build_1', title: 'Race', build: makeBuild('race') },
+        { clientMutationId: 'ok-1', op: 'put', buildId: 'ok_build_01', title: 'Ok', build: makeBuild('ok') },
+      ],
+    });
+    expect(batch.status).toBe(200);
+    expect(batch.json.results[0]).toMatchObject({
+      status: 409,
+      ok: false,
+      error: 'version_conflict',
+      server: { id: 'race_build_1', version: 1, title: 'Race winner' },
+    });
+    expect(batch.json.results[1]).toMatchObject({ status: 200, ok: true, created: true });
+    expect(race.injected).toEqual(['race_build_1']);
+    expect(batch.json.daily.creditsUsed).toBe(8);
+    expect(batch.json.daily.syncCallsUsed).toBe(1);
+    const accountRow = db.raw
+      .prepare('SELECT daily_credits FROM backup_accounts WHERE user_id = ?')
+      .get(userId) as any;
+    expect(Number(accountRow.daily_credits)).toBe(8);
+    const globalRow = db.raw
+      .prepare('SELECT daily_write_credits FROM backup_meta WHERE id = 1')
+      .get() as any;
+    expect(Number(globalRow.daily_write_credits)).toBe(8);
+    const raceBuildRow = db.raw
+      .prepare("SELECT build_json FROM backup_builds WHERE id = 'race_build_1'")
+      .get() as any;
+    expect(JSON.parse(raceBuildRow.build_json)).toEqual({ race: 'race_build_1' });
+
+    // Sole raced create reserves 8 account/global then refunds both back to 0 delta.
+    const sole = await sync(env, token, {
+      mutations: [
+        { clientMutationId: 'race-2', op: 'put', buildId: 'race_build_2', title: 'Race 2', build: makeBuild('race2') },
+      ],
+    });
+    expect(sole.json.results[0]).toMatchObject({ status: 409, ok: false, error: 'version_conflict' });
+    expect(sole.json.daily.creditsUsed).toBe(8);
+    const accountAfter = db.raw
+      .prepare('SELECT daily_credits FROM backup_accounts WHERE user_id = ?')
+      .get(userId) as any;
+    expect(Number(accountAfter.daily_credits)).toBe(8);
+    const globalAfter = db.raw
+      .prepare('SELECT daily_write_credits FROM backup_meta WHERE id = 1')
+      .get() as any;
+    expect(Number(globalAfter.daily_write_credits)).toBe(8);
+  });
+
+  it('applies migration 0002 to existing rows (lazy NULL hash) and rejects duplicate DDL without data loss', async () => {
+    const baseSql =
+      (fs.readFileSync('migrations/0001_init.sql', 'utf8') as string) +
+      '\n' +
+      (fs.readFileSync('migrations/0002_accounts.sql', 'utf8') as string) +
+      '\n' +
+      (fs.readFileSync('migrations_backup/0001_cloud_backup.sql', 'utf8') as string);
+    const dedupeSql = fs.readFileSync('migrations_backup/0002_backup_dedupe.sql', 'utf8') as string;
+    expect(dedupeSql).toMatch(/ALTER TABLE backup_builds ADD COLUMN content_hash TEXT/i);
+    expect(dedupeSql).not.toMatch(/\b(DROP|DELETE|UPDATE)\b/i);
+    const db = new SqliteD1(baseSql);
+    const env = makeEnv(db);
+    const { userId, token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const build = makeBuild('migrated');
+    const buildJson = JSON.stringify(build);
+    const metaJson = '{}';
+    db.raw
+      .prepare(
+        `INSERT INTO backup_builds (
+           user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes,
+           created_at, updated_at, deleted_at, trash_expires_at
+         ) VALUES (?, 'migrate_0001', 'Migrated', ?, ?, 1, ?, 2, ?, ?, NULL, NULL)`,
+      )
+      .run(userId, buildJson, metaJson, jsonBytes(build), new Date(t0).toISOString(), new Date(t0).toISOString());
+
+    db.raw.exec(dedupeSql);
+    const columns = db.raw.prepare('PRAGMA table_info(backup_builds)').all() as any[];
+    expect(columns.some((c) => c.name === 'content_hash')).toBe(true);
+    let row: any = db.raw
+      .prepare("SELECT content_hash, version FROM backup_builds WHERE id = 'migrate_0001'")
+      .get();
+    expect(row.content_hash).toBeNull();
+    expect(Number(row.version)).toBe(1);
+
+    const noop = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'mig-noop',
+          op: 'put',
+          buildId: 'migrate_0001',
+          baseVersion: 1,
+          title: 'Migrated',
+          build,
+          meta: {},
+        },
+      ],
+    });
+    expect(noop.json.results[0]).toMatchObject({
+      status: 200,
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: { id: 'migrate_0001', version: 1 },
+    });
+    expect(noop.json.daily.creditsUsed).toBe(0);
+    row = db.raw
+      .prepare("SELECT content_hash, version FROM backup_builds WHERE id = 'migrate_0001'")
+      .get();
+    expect(row.content_hash).toBeNull();
+    expect(Number(row.version)).toBe(1);
+
+    // D1 tracks applied migrations; re-running 0002 fails safely with no data change.
+    expect(() => db.raw.exec(dedupeSql)).toThrow(/duplicate column/i);
+    row = db.raw
+      .prepare("SELECT content_hash, version FROM backup_builds WHERE id = 'migrate_0001'")
+      .get();
+    expect(row.content_hash).toBeNull();
+    expect(Number(row.version)).toBe(1);
+
+    setNow(new Date(t0 + 20 * 60 * 1000).toISOString());
+    const changedBuild = makeBuild('migrated-v2');
+    const changed = await sync(env, token, {
+      mutations: [
+        {
+          clientMutationId: 'mig-change',
+          op: 'put',
+          buildId: 'migrate_0001',
+          baseVersion: 1,
+          title: 'Migrated',
+          build: changedBuild,
+          meta: {},
+        },
+      ],
+    });
+    expect(changed.json.results[0]).toMatchObject({
+      status: 200,
+      ok: true,
+      created: false,
+      item: { version: 2 },
+    });
+    expect(changed.json.daily.creditsUsed).toBe(8);
+    row = db.raw
+      .prepare("SELECT content_hash, version FROM backup_builds WHERE id = 'migrate_0001'")
+      .get() as any;
+    expect(Number(row.version)).toBe(2);
+    expect(row.content_hash).toBe(await backupContentHash('Migrated', changedBuild, {}));
+  });
+
+  it('stays compatible with v4.13 payload/response shapes and keeps free-tier limits intact', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const { token } = await seedUser(db, 'alice');
+    const t0 = Date.parse('2026-12-29T10:00:00.000Z');
+    setNow(new Date(t0).toISOString());
+    const first = await sync(env, token, { mutations: [makePayload('compat_0001')] });
+    expect(first.status).toBe(200);
+    expect(first.json).toMatchObject({
+      ok: true,
+      latestUpdatedAt: expect.any(String),
+      hasMore: false,
+      nextSince: null,
+      global: { ok: true, paused: false },
+    });
+    expect(first.json.results[0]).toMatchObject({
+      clientMutationId: 'mut_compat_0001_one',
+      status: 200,
+      ok: true,
+      created: true,
+      item: { id: 'compat_0001', version: 1, title: 'Build one' },
+    });
+    expect(first.json.limits).toMatchObject({
+      maxActiveBuilds: 150,
+      maxActiveBytes: 4 * 1024 * 1024,
+      maxBuildBytes: 256 * 1024,
+      maxMetaBytes: 32 * 1024,
+      maxVersionsPerBuild: 5,
+      versionCoalesceMinutes: 15,
+      trashRetentionDays: 30,
+      maxTotalBytes: 16 * 1024 * 1024,
+      maxHistoryBytes: 8 * 1024 * 1024,
+      maxTrashBytes: 4 * 1024 * 1024,
+      maxTombstones: 500,
+      maxMutationsPerSync: 10,
+      dailyWriteCredits: 200,
+      dailySyncCalls: 2000,
+    });
+    const noop = await sync(env, token, {
+      mutations: [{ ...makePayload('compat_0001'), clientMutationId: 'compat-noop', baseVersion: 1 }],
+    });
+    expect(noop.json.results[0]).toMatchObject({
+      clientMutationId: 'compat-noop',
+      status: 200,
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: { id: 'compat_0001', version: 1 },
+    });
+    expect(noop.json.daily.creditsUsed).toBe(8);
+    const legacy = await api(
+      env,
+      token,
+      'PUT',
+      '/v1/me/builds/legacy_0001',
+      putBody(makeBuild('legacy')),
+    );
+    expect(legacy.status).toBe(201);
+    expect(legacy.json).toMatchObject({
+      ok: true,
+      created: true,
+      item: { id: 'legacy_0001', version: 1 },
+    });
   });
 });

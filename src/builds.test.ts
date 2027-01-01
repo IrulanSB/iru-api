@@ -12,7 +12,9 @@ const MIGRATION_SQL =
   '\n' +
   (fs.readFileSync('migrations/0002_accounts.sql', 'utf8') as string) +
   '\n' +
-  (fs.readFileSync('migrations_backup/0001_cloud_backup.sql', 'utf8') as string);
+  (fs.readFileSync('migrations_backup/0001_cloud_backup.sql', 'utf8') as string) +
+  '\n' +
+  (fs.readFileSync('migrations_backup/0002_backup_dedupe.sql', 'utf8') as string);
 const TURNSTILE_SECRET = 'test-turnstile-secret';
 const MAX_BUILD = BUILD_LIMITS.maxBuildBytes; // 262144
 const MAX_META = BUILD_LIMITS.maxMetaBytes; // 32768
@@ -1254,5 +1256,99 @@ describe('cloud builds integration + routing', () => {
     expect(put.res.headers.get('Vary')).toBe('Origin');
     expect(put.res.headers.get('Cache-Control')).toBe('no-store');
     expect(put.res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Legacy endpoint budget optimization (dedupe / coalesce / refunds)
+// ---------------------------------------------------------------------------
+
+describe('legacy cloud build budget optimization', () => {
+  it('charges 0 for identical no-op PUT, 2 for coalesced update, and refunds conflicts', async () => {
+    const db = makeD1();
+    const env = makeEnv(db);
+    const { userId, token } = await seedUser(db, 'alice');
+    // Reset the seedUser pre-credit so refund clamping is not involved.
+    db.raw
+      .prepare('UPDATE backup_accounts SET daily_credits = 0, daily_sync_calls = 0 WHERE user_id = ?')
+      .run(userId);
+    const credits = () =>
+      Number(
+        (db.raw.prepare('SELECT daily_credits FROM backup_accounts WHERE user_id = ?').get(userId) as any)
+          .daily_credits,
+      );
+    const globalCredits = () =>
+      Number(
+        (db.raw.prepare('SELECT daily_write_credits FROM backup_meta WHERE id = 1').get() as any)
+          .daily_write_credits,
+      );
+    const baseCredits = credits();
+    const baseGlobal = globalCredits();
+    const body = { title: 'Optimized', build: makeBuild('opt'), meta: { a: 1, b: 2 } };
+    const created = await putBuild(env, token, 'opt_build_1', body);
+    expect(created.status).toBe(201);
+    expect(created.json).toMatchObject({ ok: true, created: true, item: { version: 1 } });
+    expect(credits() - baseCredits).toBe(8);
+    expect(globalCredits() - baseGlobal).toBe(8);
+
+    // Identical canonical content (reordered keys): 0 credits, 0 writes, same version.
+    const noop = await putBuild(env, token, 'opt_build_1', {
+      title: 'Optimized',
+      build: makeBuild('opt'),
+      meta: { b: 2, a: 1 },
+      baseVersion: 1,
+    });
+    expect(noop.status).toBe(200);
+    expect(noop.json).toMatchObject({
+      ok: true,
+      created: false,
+      unchanged: true,
+      item: { id: 'opt_build_1', version: 1 },
+    });
+    expect(credits() - baseCredits).toBe(8);
+    expect(globalCredits() - baseGlobal).toBe(8);
+    const vres = await handleRequest(
+      req('/v1/me/builds/opt_build_1/versions', { headers: auth(token) }),
+      env,
+    );
+    expect((await vres.json()).items.map((i: any) => i.version)).toEqual([1]);
+
+    // Coalesced update inside 15 minutes: +2 account, +8 global (full weight).
+    const coalesced = await putBuild(env, token, 'opt_build_1', {
+      title: 'Optimized',
+      build: makeBuild('opt2'),
+      meta: { a: 1, b: 2 },
+      baseVersion: 1,
+    });
+    expect(coalesced.status).toBe(200);
+    expect(coalesced.json).toMatchObject({
+      ok: true,
+      created: false,
+      coalesced: true,
+      item: { id: 'opt_build_1', version: 2 },
+    });
+    expect(credits() - baseCredits).toBe(10);
+    expect(globalCredits() - baseGlobal).toBe(16);
+
+    // Stale baseVersion conflicts and delete conflicts write nothing -> refunded.
+    const conflict = await putBuild(env, token, 'opt_build_1', {
+      title: 'Optimized',
+      build: makeBuild('opt3'),
+      baseVersion: 1,
+    });
+    expect(conflict.status).toBe(409);
+    expect(credits() - baseCredits).toBe(10);
+    expect(globalCredits() - baseGlobal).toBe(16);
+    const staleDelete = await deleteBuild(env, token, 'opt_build_1', { baseVersion: 1 });
+    expect(staleDelete.status).toBe(409);
+    expect(credits() - baseCredits).toBe(10);
+    expect(globalCredits() - baseGlobal).toBe(16);
+
+    // Successful legacy delete still costs 4 credits / 4 global.
+    const deleted = await deleteBuild(env, token, 'opt_build_1', { baseVersion: 2 });
+    expect(deleted.status).toBe(200);
+    expect(deleted.json).toMatchObject({ ok: true, alreadyDeleted: false, item: { version: 3 } });
+    expect(credits() - baseCredits).toBe(14);
+    expect(globalCredits() - baseGlobal).toBe(20);
   });
 });

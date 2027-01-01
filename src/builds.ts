@@ -32,6 +32,8 @@ import {
   BACKUP_LIMITS,
   backupItemFromRow,
   maybeMigrateLegacyBuilds,
+  refundAccountCredits,
+  refundGlobalCredits,
   type BackupBuildRow,
   type PublicBuildItemLike,
 } from './backup_store';
@@ -46,7 +48,7 @@ export {
 } from './backup';
 
 const BUILD_COLUMNS =
-  'user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes, created_at, updated_at, deleted_at, trash_expires_at';
+  'user_id, id, title, build_json, meta_json, version, build_bytes, meta_bytes, created_at, updated_at, deleted_at, trash_expires_at, content_hash';
 
 function buildJson(ctx: AccountsContext, body: unknown, status: number = 200): Response {
   return jsonResponse(body, { status, corsOrigin: ctx.corsOrigin, cacheControl: 'no-store' });
@@ -205,8 +207,32 @@ export async function handleBuildPut(
   );
   if (rejected) return rejected;
   const result = await applyPutCore(ctx.backupDb, userId, id, v, v.baseVersion, nowIso);
+  if (!result.ok || result.unchanged === true) {
+    // Non-writing failure (404/409/413) or identical-content no-op: refund.
+    await refundAccountCredits(ctx.backupDb, userId, BACKUP_LIMITS.saveCreditCost, nowMs);
+    await refundGlobalCredits(ctx.backupDb, BACKUP_LIMITS.saveCreditCost, nowMs);
+    if (!result.ok) return legacyFailureResponse(ctx, result);
+  } else if (result.coalesced === true) {
+    // Coalesced update keeps the full global write weight but discounts account credits.
+    await refundAccountCredits(
+      ctx.backupDb,
+      userId,
+      BACKUP_LIMITS.saveCreditCost - BACKUP_LIMITS.coalescedSaveCreditCost,
+      nowMs,
+    );
+  }
   if (!result.ok) return legacyFailureResponse(ctx, result);
-  return buildJson(ctx, { ok: true, created: result.created, item: result.item }, result.created ? 201 : 200);
+  return buildJson(
+    ctx,
+    {
+      ok: true,
+      created: result.created,
+      item: result.item,
+      ...(result.unchanged === true ? { unchanged: true } : {}),
+      ...(result.coalesced === true ? { coalesced: true } : {}),
+    },
+    result.created ? 201 : 200,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +340,12 @@ export async function handleBuildDelete(
   );
   if (rejected) return rejected;
   const result = await applyDeleteCore(ctx.backupDb, userId, id, parsedVersion.baseVersion, nowIso);
-  if (!result.ok) return legacyFailureResponse(ctx, result);
+  if (!result.ok || result.alreadyDeleted) {
+    // Non-writing failure (404/409) or race already-deleted: refund.
+    await refundAccountCredits(ctx.backupDb, userId, BACKUP_LIMITS.deleteCreditCost, nowMs);
+    await refundGlobalCredits(ctx.backupDb, BACKUP_LIMITS.deleteCreditCost, nowMs);
+    if (!result.ok) return legacyFailureResponse(ctx, result);
+  }
   return buildJson(ctx, { ok: true, alreadyDeleted: result.alreadyDeleted, item: result.item });
 }
 
@@ -541,6 +572,12 @@ export async function handleBuildImport(
   }
 
   const uniqueItems = uniqueEntries.map((e) => e.item);
+  if (candidates.length > 0 && createdById.size === 0) {
+    // Every candidate lost a race / failed without writing: refund flat import charge.
+    await refundAccountCredits(db, userId, BACKUP_LIMITS.saveCreditCost, nowMs);
+    await refundGlobalCredits(db, BACKUP_LIMITS.saveCreditCost, nowMs);
+  }
+
   const created: PublicBuildItemLike[] = uniqueItems
     .map((item) => createdById.get(item.id))
     .filter((item): item is PublicBuildItemLike => item !== undefined);

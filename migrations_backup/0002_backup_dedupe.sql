@@ -1,0 +1,19 @@
+-- iru-api cloud backup dedupe / cheaper coalesced writes (additive).
+-- Apply with (owner action, never by tests/agents):
+--   npx wrangler d1 migrations apply BACKUP_DB --remote
+--
+-- Adds a nullable canonical content hash to active build rows so identical
+-- no-op puts can be detected without rewriting the row, version history or
+-- budgets. Existing rows keep NULL and are lazily hashed in memory from their
+-- stored title/build_json/meta_json on read/put; the hash is persisted on the
+-- next real write. No backfill script is needed.
+--
+-- Canonicalization (stable across clients, documented in src/backup.ts):
+--   sha256_hex(UTF-8(stableStringify([title, build, meta])))
+-- where title is the normalized title string and stableStringify is JSON with
+-- object keys sorted lexicographically (JS code-unit order), arrays kept in
+-- order, and non-finite numbers serialized as null.
+--
+-- No extra index: lookups are always by the composite primary key
+-- (user_id, id), so an index on content_hash would only add write cost.
+ALTER TABLE backup_builds ADD COLUMN content_hash TEXT;

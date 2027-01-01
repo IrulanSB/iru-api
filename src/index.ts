@@ -78,6 +78,12 @@ import {
   handleRevisionCreate,
 } from './revisions';
 import {
+  handleAdminVideos,
+  handleVideoFlag,
+  handleVideoList,
+  videosEndpointIndex,
+} from './videos';
+import {
   ATLAS_PENDING_KEY,
   ATLAS_VOTES_KEY,
   DEFAULT_ATLAS_REPO,
@@ -1976,6 +1982,72 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return handleAdminRevisions(request, atlasContext, path);
     }
 
+    // v5 community videos: owner-curated public catalog + signed-in flags.
+    if (path === '/v1/videos') {
+      if (request.method !== 'GET') {
+        return methodNotAllowed('GET, OPTIONS', 'Only GET and OPTIONS are supported.', corsOrigin);
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Video storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleVideoList(request, atlasContext);
+    }
+
+    const videoFlagMatch = /^\/v1\/videos\/([^/]+)\/flag$/.exec(path);
+    if (videoFlagMatch) {
+      if (request.method !== 'POST') {
+        return methodNotAllowed(
+          'POST, OPTIONS',
+          'Only POST and OPTIONS are supported for this endpoint.',
+          corsOrigin,
+        );
+      }
+      const decodedVideoId = decodeSegment(videoFlagMatch[1]);
+      if (decodedVideoId === null) {
+        return jsonResponse(
+          { ok: false, error: 'invalid_id', message: 'Video id is invalid.' },
+          { status: 400, corsOrigin },
+        );
+      }
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Video storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleVideoFlag(request, atlasContext, decodedVideoId);
+    }
+
+    // v5 community videos admin CRUD (same admin auth/no-store conventions).
+    if (
+      path === '/v1/admin/videos' ||
+      /^\/v1\/admin\/videos\/[^/]+$/.test(path) ||
+      /^\/v1\/admin\/video-flags\/[^/]+$/.test(path)
+    ) {
+      if (!atlasContext) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'database_unavailable',
+            message: 'Admin storage is temporarily unavailable.',
+          },
+          { status: 503, corsOrigin },
+        );
+      }
+      return handleAdminVideos(request, atlasContext, path);
+    }
+
     if (path === '/v1/admin' || path.startsWith('/v1/admin/')) {
       if (!atlasContext) {
         return jsonResponse(
@@ -2402,7 +2474,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (path === '/') {
       const extras =
         atlasDb || env?.TURNSTILE_SECRET || env?.TURNSTILE_SITE_KEY
-          ? atlasEndpointIndex()
+          ? { ...atlasEndpointIndex(), ...videosEndpointIndex() }
           : {};
       return jsonResponse(
         {
