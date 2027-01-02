@@ -13,6 +13,10 @@
  *   response conventions. Creating a video parses YouTube URLs/IDs and
  *   auto-fills missing title/creator/creatorUrl via YouTube oEmbed (bounded
  *   timeout; failure is graceful).
+ * - v5.2 owner-curated YouTube series/playlists (`video_series`) share the
+ *   same public `/v1/videos` payload (additive `series` array + KV envelope
+ *   v2) and admin auth/cache-invalidation conventions under
+ *   `/v1/admin/video-series*`.
  */
 import {
   consumeRateLimits,
@@ -47,9 +51,12 @@ export const VIDEO_FLAG_REASONS = ['outdated', 'wrong-metadata', 'broken-link', 
 export type VideoFlagReason = (typeof VIDEO_FLAG_REASONS)[number];
 
 export const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+export const YOUTUBE_PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{12,80}$/;
 
 export const VIDEO_LIST_KV_KEY = 'v1:videos:list';
 export const VIDEO_CACHE_META_KEY = 'videos_list';
+/** Cache envelope version; v2 adds the playlist/series array to the payload. */
+export const VIDEO_CACHE_ENVELOPE_VERSION = 2;
 /** Short public-list cache TTL (5 minutes); admin writes invalidate immediately. */
 export const VIDEOS_CACHE_TTL_SECONDS = 300;
 
@@ -64,6 +71,7 @@ export const VIDEO_TAG_MAX_LENGTH = 32;
 export const VIDEO_MAX_DURATION_SECONDS = 86400;
 export const VIDEO_FLAG_NOTE_MAX_LENGTH = 500;
 export const VIDEO_OEMBED_TIMEOUT_MS = 3000;
+export const VIDEO_SERIES_MAX_VIDEO_COUNT = 100000;
 
 /** Per-account (plus hashed-IP) flag write limits (D1 rate_limits). */
 export const VIDEO_FLAG_RATE_LIMITS = {
@@ -120,6 +128,33 @@ export interface AdminVideoFlag {
 
 export interface AdminVideo extends PublicVideo {
   flags: AdminVideoFlag[];
+}
+
+export interface VideoSeriesRow {
+  id: string;
+  title: string;
+  creator: string;
+  creator_url: string;
+  category: VideoCategory;
+  description: string;
+  video_count: number | null;
+  thumbnail_video_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicVideoSeries {
+  id: string;
+  title: string;
+  creator: string;
+  /** Always a string (`''` when unset); the DB column is NOT NULL DEFAULT ''. */
+  creatorUrl: string;
+  category: VideoCategory;
+  description: string;
+  videoCount: number | null;
+  thumbnailVideoId: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface VideoFlagJoinRow {
@@ -255,6 +290,7 @@ async function dbBatch(db: D1DatabaseLike, statements: D1PreparedStatementLike[]
 
 const VIDEO_ORDER_SQL =
   "ORDER BY CASE WHEN recorded_on IS NULL OR recorded_on = '' THEN 1 ELSE 0 END ASC, recorded_on DESC, created_at DESC, id ASC";
+const SERIES_ORDER_SQL = 'ORDER BY created_at DESC, id DESC';
 
 async function loadVideoRows(db: D1DatabaseLike): Promise<VideoRow[]> {
   return await dbAll<VideoRow>(db, `SELECT * FROM videos ${VIDEO_ORDER_SQL}`);
@@ -262,6 +298,26 @@ async function loadVideoRows(db: D1DatabaseLike): Promise<VideoRow[]> {
 
 async function loadVideoById(db: D1DatabaseLike, id: string): Promise<VideoRow | null> {
   return await dbFirst<VideoRow>(db, 'SELECT * FROM videos WHERE id = ?', id);
+}
+
+async function loadSeriesRows(db: D1DatabaseLike): Promise<VideoSeriesRow[]> {
+  return await dbAll<VideoSeriesRow>(db, `SELECT * FROM video_series ${SERIES_ORDER_SQL}`);
+}
+
+/**
+ * Public list reads tolerate a pre-0006 database (or an older test fixture)
+ * where `video_series` does not exist yet: series is simply empty.
+ */
+async function loadSeriesRowsSafe(db: D1DatabaseLike): Promise<VideoSeriesRow[]> {
+  try {
+    return await loadSeriesRows(db);
+  } catch {
+    return [];
+  }
+}
+
+async function loadSeriesById(db: D1DatabaseLike, id: string): Promise<VideoSeriesRow | null> {
+  return await dbFirst<VideoSeriesRow>(db, 'SELECT * FROM video_series WHERE id = ?', id);
 }
 
 function accountNameFromRow(row: { display_name?: string | null; username?: string | null }): string | null {
@@ -331,6 +387,21 @@ export function publicVideoFromRow(row: VideoRow): PublicVideo {
   };
 }
 
+export function publicVideoSeriesFromRow(row: VideoSeriesRow): PublicVideoSeries {
+  return {
+    id: row.id,
+    title: row.title,
+    creator: row.creator,
+    creatorUrl: row.creator_url ?? '',
+    category: row.category,
+    description: row.description ?? '',
+    videoCount: typeof row.video_count === 'number' ? row.video_count : null,
+    thumbnailVideoId: row.thumbnail_video_id ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // YouTube ID parsing
 // ---------------------------------------------------------------------------
@@ -395,8 +466,65 @@ export function parseYouTubeId(raw: unknown): string | null {
   return null;
 }
 
+/**
+ * Accepts a bare playlist ID (`[A-Za-z0-9_-]{12,80}`) or a YouTube playlist URL
+ * (playlist?list=, watch?v=...&list=, embed/videoseries?list=,
+ * youtu.be/...?list=). Watch URLs without a `list` parameter are rejected.
+ */
+export function parsePlaylistId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  if (YOUTUBE_PLAYLIST_ID_RE.test(trimmed)) return trimmed;
+
+  let candidate = trimmed;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+    if (
+      /^(?:www\.|m\.|music\.)?(?:youtube\.com|youtube-nocookie\.com)\//i.test(candidate) ||
+      /^(?:www\.)?youtu\.be\//i.test(candidate)
+    ) {
+      candidate = `https://${candidate}`;
+    } else {
+      return null;
+    }
+  }
+
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  const host = url.hostname.toLowerCase();
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    const list = (url.searchParams.get('list') ?? '').trim();
+    return YOUTUBE_PLAYLIST_ID_RE.test(list) ? list : null;
+  }
+  if (!YOUTUBE_HOSTS.has(host)) return null;
+  const segments = url.pathname.split('/').filter(Boolean).map((segment) => segment.toLowerCase());
+  if (segments.length === 0) return null;
+  const first = segments[0];
+  let list = '';
+  if (first === 'playlist') {
+    list = (url.searchParams.get('list') ?? '').trim();
+  } else if (first === 'watch') {
+    // Watch URLs are only accepted when they carry a playlist `list` param.
+    list = (url.searchParams.get('list') ?? '').trim();
+  } else if (first === 'embed' && segments[1] === 'videoseries') {
+    list = (url.searchParams.get('list') ?? '').trim();
+  } else {
+    return null;
+  }
+  return YOUTUBE_PLAYLIST_ID_RE.test(list) ? list : null;
+}
+
 export function youtubeOEmbedUrl(videoId: string): string {
   return `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
+}
+
+export function youtubePlaylistOEmbedUrl(playlistId: string): string {
+  return `https://www.youtube.com/oembed?url=https://www.youtube.com/playlist?list=${playlistId}&format=json`;
 }
 
 interface OEmbedMetadata {
@@ -405,7 +533,7 @@ interface OEmbedMetadata {
   creatorUrl?: string;
 }
 
-async function fetchYouTubeOEmbed(videoId: string): Promise<OEmbedMetadata | null> {
+async function fetchOEmbed(oembedUrl: string): Promise<OEmbedMetadata | null> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -416,7 +544,7 @@ async function fetchYouTubeOEmbed(videoId: string): Promise<OEmbedMetadata | nul
   });
   try {
     const response = await Promise.race([
-      fetch(youtubeOEmbedUrl(videoId), {
+      fetch(oembedUrl, {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: controller.signal,
@@ -441,6 +569,14 @@ async function fetchYouTubeOEmbed(videoId: string): Promise<OEmbedMetadata | nul
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+async function fetchYouTubeOEmbed(videoId: string): Promise<OEmbedMetadata | null> {
+  return await fetchOEmbed(youtubeOEmbedUrl(videoId));
+}
+
+async function fetchYouTubePlaylistOEmbed(playlistId: string): Promise<OEmbedMetadata | null> {
+  return await fetchOEmbed(youtubePlaylistOEmbedUrl(playlistId));
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +725,34 @@ function parseTagsValue(raw: unknown): ParseResult<string[]> {
   return { ok: true, value: out };
 }
 
+function parseVideoCountValue(raw: unknown): ParseResult<number | null> {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw === 'string' && !raw.trim()) return { ok: true, value: null };
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    return { ok: false, message: 'Video count must be a whole number.' };
+  }
+  if (raw < 0 || raw > VIDEO_SERIES_MAX_VIDEO_COUNT) {
+    return {
+      ok: false,
+      message: `Video count must be between 0 and ${VIDEO_SERIES_MAX_VIDEO_COUNT}.`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+function parseThumbnailVideoIdValue(raw: unknown): ParseResult<string | null> {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== 'string') {
+    return { ok: false, message: 'Thumbnail video id must be an 11-character YouTube video id.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!YOUTUBE_VIDEO_ID_RE.test(trimmed)) {
+    return { ok: false, message: 'Thumbnail video id must be an 11-character YouTube video id.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
 function normalizeOEmbedTitle(raw: string | undefined): string | null {
   if (typeof raw !== 'string' || DISALLOWED_CONTROL_RE.test(raw)) return null;
   const collapsed = raw.replace(/\s+/g, ' ').trim();
@@ -705,11 +869,54 @@ function parseCachedVideo(value: unknown): PublicVideo | null {
   };
 }
 
+function parseCachedVideoSeries(value: unknown): PublicVideoSeries | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== 'string' || !YOUTUBE_PLAYLIST_ID_RE.test(value.id)) return null;
+  if (typeof value.title !== 'string' || !value.title) return null;
+  if (typeof value.creator !== 'string' || !value.creator) return null;
+  if (typeof value.creatorUrl !== 'string') return null;
+  if (!isVideoCategory(value.category)) return null;
+  if (typeof value.description !== 'string') return null;
+  if (
+    !(
+      value.videoCount === null ||
+      (typeof value.videoCount === 'number' &&
+        Number.isInteger(value.videoCount) &&
+        value.videoCount >= 0 &&
+        value.videoCount <= VIDEO_SERIES_MAX_VIDEO_COUNT)
+    )
+  ) {
+    return null;
+  }
+  if (
+    !(
+      value.thumbnailVideoId === null ||
+      (typeof value.thumbnailVideoId === 'string' &&
+        YOUTUBE_VIDEO_ID_RE.test(value.thumbnailVideoId))
+    )
+  ) {
+    return null;
+  }
+  if (typeof value.createdAt !== 'string' || typeof value.updatedAt !== 'string') return null;
+  return {
+    id: value.id,
+    title: value.title,
+    creator: value.creator,
+    creatorUrl: value.creatorUrl,
+    category: value.category,
+    description: value.description,
+    videoCount: value.videoCount,
+    thumbnailVideoId: value.thumbnailVideoId,
+    createdAt: value.createdAt,
+    updatedAt: value.updatedAt,
+  };
+}
+
 function parseVideoCacheEnvelope(
   raw: string | null,
   expectedVersion: number,
   nowMs: number,
-): { videos: PublicVideo[]; capturedAt: string } | null {
+): { videos: PublicVideo[]; series: PublicVideoSeries[]; capturedAt: string } | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   let parsed: unknown;
   try {
@@ -717,7 +924,9 @@ function parseVideoCacheEnvelope(
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.version !== 1) return null;
+  // Envelope v1 lacked `series`; reject it (and any malformed v2 doc) so the
+  // next request backfills both collections from D1 instead of omitting series.
+  if (!isRecord(parsed) || parsed.version !== VIDEO_CACHE_ENVELOPE_VERSION) return null;
   if (parsed.cacheVersion !== expectedVersion) return null;
   if (
     typeof parsed.capturedAt !== 'string' ||
@@ -725,14 +934,26 @@ function parseVideoCacheEnvelope(
   ) {
     return null;
   }
-  if (!isRecord(parsed.data) || !Array.isArray(parsed.data.items)) return null;
+  if (
+    !isRecord(parsed.data) ||
+    !Array.isArray(parsed.data.items) ||
+    !Array.isArray(parsed.data.series)
+  ) {
+    return null;
+  }
   const videos: PublicVideo[] = [];
   for (const rawVideo of parsed.data.items) {
     const video = parseCachedVideo(rawVideo);
     if (!video) return null;
     videos.push(video);
   }
-  return { videos, capturedAt: parsed.capturedAt };
+  const series: PublicVideoSeries[] = [];
+  for (const rawSeries of parsed.data.series) {
+    const entry = parseCachedVideoSeries(rawSeries);
+    if (!entry) return null;
+    series.push(entry);
+  }
+  return { videos, series, capturedAt: parsed.capturedAt };
 }
 
 // ---------------------------------------------------------------------------
@@ -760,18 +981,21 @@ export async function handleVideoList(request: Request, ctx: VideosContext): Pro
         stale: false,
         ttlSeconds: VIDEOS_CACHE_TTL_SECONDS,
         videos: cached.videos,
+        series: cached.series,
       });
     }
   }
 
   const rows = await loadVideoRows(ctx.db);
   const videos = rows.map(publicVideoFromRow);
+  const seriesRows = await loadSeriesRowsSafe(ctx.db);
+  const series = seriesRows.map(publicVideoSeriesFromRow);
   if (ctx.kv) {
     const envelope = {
-      version: 1,
+      version: VIDEO_CACHE_ENVELOPE_VERSION,
       cacheVersion,
       capturedAt: nowIso,
-      data: { items: videos },
+      data: { items: videos, series },
     };
     await kvPut(ctx.kv, VIDEO_LIST_KV_KEY, JSON.stringify(envelope));
   }
@@ -782,6 +1006,7 @@ export async function handleVideoList(request: Request, ctx: VideosContext): Pro
     stale: false,
     ttlSeconds: VIDEOS_CACHE_TTL_SECONDS,
     videos,
+    series,
   });
 }
 
@@ -1255,6 +1480,316 @@ async function handleAdminVideoFlagDelete(ctx: VideosContext, flagId: string): P
 }
 
 // ---------------------------------------------------------------------------
+// Admin video-series handlers (/v1/admin/video-series*)
+// ---------------------------------------------------------------------------
+
+async function handleAdminSeriesList(ctx: VideosContext): Promise<Response> {
+  const rows = await loadSeriesRows(ctx.db);
+  return videosJson(ctx, { ok: true, series: rows.map(publicVideoSeriesFromRow) });
+}
+
+async function handleAdminSeriesCreate(request: Request, ctx: VideosContext): Promise<Response> {
+  const bodyResult = await readJsonBody(request, VIDEO_BODY_MAX_BYTES);
+  if (!bodyResult.ok) {
+    return videosError(ctx, bodyResult.status, bodyResult.error, bodyResult.message);
+  }
+  const body = bodyResult.body;
+  const fieldErrors: Record<string, string> = {};
+
+  let id: string | null = null;
+  // Precedence: playlistId > url > youtubeUrl (youtubeUrl is the Owner console
+  // create-body alias for url). Empty/whitespace values count as not supplied.
+  const isSourceSupplied = (value: unknown): boolean =>
+    value !== undefined && value !== null && !(typeof value === 'string' && value.trim() === '');
+  let sourceField: 'playlistId' | 'url' | 'youtubeUrl' = 'url';
+  if (isSourceSupplied(body.playlistId)) sourceField = 'playlistId';
+  else if (isSourceSupplied(body.url)) sourceField = 'url';
+  else if (isSourceSupplied(body.youtubeUrl)) sourceField = 'youtubeUrl';
+
+  const rawSource =
+    sourceField === 'playlistId'
+      ? body.playlistId
+      : sourceField === 'url'
+        ? body.url
+        : body.youtubeUrl;
+  if (
+    rawSource === undefined ||
+    rawSource === null ||
+    (typeof rawSource === 'string' && !rawSource.trim())
+  ) {
+    fieldErrors.url = 'Provide a YouTube playlist URL or playlist id.';
+  } else if (typeof rawSource !== 'string') {
+    fieldErrors[sourceField] =
+      sourceField === 'playlistId' ? 'Playlist id must be a string.' : 'URL must be a string.';
+  } else {
+    id = parsePlaylistId(rawSource);
+    if (!id) {
+      fieldErrors[sourceField] = 'Enter a valid YouTube playlist URL or playlist id.';
+    }
+  }
+
+  let category: VideoCategory | null = null;
+  if (body.category === undefined || body.category === null) {
+    fieldErrors.category = `Category must be one of: ${VIDEO_CATEGORIES.join(', ')}.`;
+  } else {
+    category = parseCategoryValue(body.category);
+    if (!category) fieldErrors.category = `Category must be one of: ${VIDEO_CATEGORIES.join(', ')}.`;
+  }
+
+  let title: string | null = null;
+  if (body.title !== undefined && body.title !== null) {
+    if (typeof body.title !== 'string') {
+      fieldErrors.title = 'Title must be a string.';
+    } else {
+      const parsedTitle = parseTitleValue(body.title);
+      if (!parsedTitle.ok) fieldErrors.title = parsedTitle.message;
+      else title = parsedTitle.value;
+    }
+  }
+
+  let creator: string | null = null;
+  if (body.creator !== undefined && body.creator !== null) {
+    if (typeof body.creator !== 'string') {
+      fieldErrors.creator = 'Creator must be a string.';
+    } else {
+      const parsedCreator = parseCreatorValue(body.creator);
+      if (!parsedCreator.ok) fieldErrors.creator = parsedCreator.message;
+      else creator = parsedCreator.value;
+    }
+  }
+
+  let creatorUrl: string | null = null;
+  if (body.creatorUrl !== undefined && body.creatorUrl !== null) {
+    const parsedUrl = parseCreatorUrlValue(body.creatorUrl);
+    if (!parsedUrl.ok) fieldErrors.creatorUrl = parsedUrl.message;
+    else creatorUrl = parsedUrl.value;
+  }
+
+  let description = '';
+  if (body.description !== undefined && body.description !== null) {
+    if (typeof body.description !== 'string') {
+      fieldErrors.description = 'Description must be a string.';
+    } else {
+      const parsedDescription = parseDescriptionValue(body.description);
+      if (!parsedDescription.ok) fieldErrors.description = parsedDescription.message;
+      else description = parsedDescription.value;
+    }
+  }
+
+  let videoCount: number | null = null;
+  if (body.videoCount !== undefined && body.videoCount !== null) {
+    const parsedCount = parseVideoCountValue(body.videoCount);
+    if (!parsedCount.ok) fieldErrors.videoCount = parsedCount.message;
+    else videoCount = parsedCount.value;
+  }
+
+  let thumbnailVideoId: string | null = null;
+  if (body.thumbnailVideoId !== undefined && body.thumbnailVideoId !== null) {
+    const parsedThumb = parseThumbnailVideoIdValue(body.thumbnailVideoId);
+    if (!parsedThumb.ok) fieldErrors.thumbnailVideoId = parsedThumb.message;
+    else thumbnailVideoId = parsedThumb.value;
+  }
+
+  if (Object.keys(fieldErrors).length > 0 || !id || !category) {
+    return videosError(ctx, 400, 'invalid_video_series', 'Video series payload is invalid.', {
+      fieldErrors,
+    });
+  }
+
+  const duplicate = await dbFirst<{ id: string }>(
+    ctx.db,
+    'SELECT id FROM video_series WHERE id = ?',
+    id,
+  );
+  if (duplicate) {
+    return videosError(
+      ctx,
+      409,
+      'video_series_exists',
+      'A video series with that YouTube playlist id already exists.',
+      { playlistId: id },
+    );
+  }
+
+  if (!title || !creator || !creatorUrl) {
+    const oembed = await fetchYouTubePlaylistOEmbed(id);
+    if (oembed) {
+      if (!title) title = normalizeOEmbedTitle(oembed.title);
+      if (!creator) creator = normalizeOEmbedCreator(oembed.creator);
+      if (!creatorUrl) creatorUrl = normalizeOEmbedCreatorUrl(oembed.creatorUrl);
+    }
+  }
+  if (!title || !creator) {
+    return videosError(
+      ctx,
+      422,
+      'video_series_metadata_unavailable',
+      'Could not load title and creator from YouTube. Provide title and creator explicitly.',
+      {
+        fieldErrors: {
+          ...(title ? {} : { title: 'Title is required.' }),
+          ...(creator ? {} : { creator: 'Creator is required.' }),
+        },
+      },
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    await dbRun(
+      ctx.db,
+      `INSERT INTO video_series (id, title, creator, creator_url, category, description, video_count, thumbnail_video_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      title,
+      creator,
+      creatorUrl ?? '',
+      category,
+      description,
+      videoCount,
+      thumbnailVideoId,
+      nowIso,
+      nowIso,
+    );
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      return videosError(
+        ctx,
+        409,
+        'video_series_exists',
+        'A video series with that YouTube playlist id already exists.',
+        { playlistId: id },
+      );
+    }
+    throw error;
+  }
+  await invalidateVideosCache(ctx, nowIso);
+  const row = await loadSeriesById(ctx.db, id);
+  if (!row) {
+    return videosError(ctx, 500, 'internal_error', 'Video series could not be reloaded.');
+  }
+  return videosJson(ctx, { ok: true, series: publicVideoSeriesFromRow(row) });
+}
+
+async function handleAdminSeriesPatch(
+  request: Request,
+  ctx: VideosContext,
+  seriesId: string,
+): Promise<Response> {
+  const bodyResult = await readJsonBody(request, VIDEO_BODY_MAX_BYTES);
+  if (!bodyResult.ok) {
+    return videosError(ctx, bodyResult.status, bodyResult.error, bodyResult.message);
+  }
+  const body = bodyResult.body;
+  const existing = await loadSeriesById(ctx.db, seriesId);
+  if (!existing) {
+    return videosError(ctx, 404, 'video_series_not_found', 'Video series not found.');
+  }
+
+  const updates: Record<string, unknown> = {};
+  const fieldErrors: Record<string, string> = {};
+
+  if ('title' in body) {
+    if (typeof body.title !== 'string') {
+      fieldErrors.title = 'Title must be a string.';
+    } else {
+      const parsedTitle = parseTitleValue(body.title);
+      if (!parsedTitle.ok) fieldErrors.title = parsedTitle.message;
+      else if (!parsedTitle.value) fieldErrors.title = 'Title is required.';
+      else updates.title = parsedTitle.value;
+    }
+  }
+  if ('creator' in body) {
+    if (typeof body.creator !== 'string') {
+      fieldErrors.creator = 'Creator must be a string.';
+    } else {
+      const parsedCreator = parseCreatorValue(body.creator);
+      if (!parsedCreator.ok) fieldErrors.creator = parsedCreator.message;
+      else if (!parsedCreator.value) fieldErrors.creator = 'Creator is required.';
+      else updates.creator = parsedCreator.value;
+    }
+  }
+  if ('creatorUrl' in body) {
+    const parsedUrl = parseCreatorUrlValue(body.creatorUrl);
+    if (!parsedUrl.ok) fieldErrors.creatorUrl = parsedUrl.message;
+    else updates.creator_url = parsedUrl.value ?? '';
+  }
+  if ('description' in body) {
+    if (body.description === null) {
+      updates.description = '';
+    } else if (typeof body.description !== 'string') {
+      fieldErrors.description = 'Description must be a string.';
+    } else {
+      const parsedDescription = parseDescriptionValue(body.description);
+      if (!parsedDescription.ok) fieldErrors.description = parsedDescription.message;
+      else updates.description = parsedDescription.value;
+    }
+  }
+  if ('category' in body) {
+    const category = parseCategoryValue(body.category);
+    if (!category) {
+      fieldErrors.category = `Category must be one of: ${VIDEO_CATEGORIES.join(', ')}.`;
+    } else {
+      updates.category = category;
+    }
+  }
+  if ('videoCount' in body) {
+    const parsedCount = parseVideoCountValue(body.videoCount);
+    if (!parsedCount.ok) fieldErrors.videoCount = parsedCount.message;
+    else updates.video_count = parsedCount.value;
+  }
+  if ('thumbnailVideoId' in body) {
+    const parsedThumb = parseThumbnailVideoIdValue(body.thumbnailVideoId);
+    if (!parsedThumb.ok) fieldErrors.thumbnailVideoId = parsedThumb.message;
+    else updates.thumbnail_video_id = parsedThumb.value;
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    return videosError(ctx, 400, 'invalid_video_series', 'Video series patch is invalid.', {
+      fieldErrors,
+    });
+  }
+  if (Object.keys(updates).length === 0) {
+    return videosError(ctx, 400, 'invalid_video_series', 'No supported fields to update.');
+  }
+
+  const nowIso = new Date().toISOString();
+  updates.updated_at = nowIso;
+  const columns = Object.keys(updates);
+  const setSql = columns.map((column) => `${column} = ?`).join(', ');
+  await dbRun(
+    ctx.db,
+    `UPDATE video_series SET ${setSql} WHERE id = ?`,
+    ...columns.map((column) => updates[column]),
+    seriesId,
+  );
+  await invalidateVideosCache(ctx, nowIso);
+  const row = await loadSeriesById(ctx.db, seriesId);
+  if (!row) {
+    return videosError(ctx, 500, 'internal_error', 'Video series could not be reloaded.');
+  }
+  return videosJson(ctx, { ok: true, series: publicVideoSeriesFromRow(row) });
+}
+
+async function handleAdminSeriesDelete(
+  ctx: VideosContext,
+  seriesId: string,
+): Promise<Response> {
+  const existing = await dbFirst<{ id: string }>(
+    ctx.db,
+    'SELECT id FROM video_series WHERE id = ?',
+    seriesId,
+  );
+  if (!existing) {
+    return videosError(ctx, 404, 'video_series_not_found', 'Video series not found.');
+  }
+  const nowIso = new Date().toISOString();
+  await dbRun(ctx.db, 'DELETE FROM video_series WHERE id = ?', seriesId);
+  await invalidateVideosCache(ctx, nowIso);
+  return videosJson(ctx, { ok: true });
+}
+
+// ---------------------------------------------------------------------------
 // Admin router (/v1/admin/videos* + /v1/admin/video-flags/:flagId)
 // ---------------------------------------------------------------------------
 
@@ -1283,6 +1818,31 @@ export async function handleAdminVideos(
       { ok: false, error: 'method_not_allowed', message: 'Use GET or POST.' },
       405,
       { Allow: 'GET, POST, OPTIONS' },
+    );
+  }
+
+  if (path === '/v1/admin/video-series') {
+    if (request.method === 'GET') return handleAdminSeriesList(ctx);
+    if (request.method === 'POST') return handleAdminSeriesCreate(request, ctx);
+    return videosJson(
+      ctx,
+      { ok: false, error: 'method_not_allowed', message: 'Use GET or POST.' },
+      405,
+      { Allow: 'GET, POST, OPTIONS' },
+    );
+  }
+
+  const seriesMatch = /^\/v1\/admin\/video-series\/([^/]+)$/.exec(path);
+  if (seriesMatch) {
+    const seriesId = decodeIdSegment(seriesMatch[1]);
+    if (!seriesId) return adminError(ctx, 400, 'invalid_id', 'Video series id is invalid.');
+    if (request.method === 'PATCH') return handleAdminSeriesPatch(request, ctx, seriesId);
+    if (request.method === 'DELETE') return handleAdminSeriesDelete(ctx, seriesId);
+    return videosJson(
+      ctx,
+      { ok: false, error: 'method_not_allowed', message: 'Use PATCH or DELETE.' },
+      405,
+      { Allow: 'PATCH, DELETE, OPTIONS' },
     );
   }
 
@@ -1329,5 +1889,7 @@ export function videosEndpointIndex(): Record<string, unknown> {
     adminVideos: 'GET|POST /v1/admin/videos',
     adminVideo: 'PATCH|DELETE /v1/admin/videos/{id}',
     adminVideoFlag: 'DELETE /v1/admin/video-flags/{flagId}',
+    adminVideoSeries: 'GET|POST /v1/admin/video-series',
+    adminVideoSeriesItem: 'PATCH|DELETE /v1/admin/video-series/{id}',
   };
 }

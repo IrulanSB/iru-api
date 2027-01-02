@@ -2033,7 +2033,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (
       path === '/v1/admin/videos' ||
       /^\/v1\/admin\/videos\/[^/]+$/.test(path) ||
-      /^\/v1\/admin\/video-flags\/[^/]+$/.test(path)
+      /^\/v1\/admin\/video-flags\/[^/]+$/.test(path) ||
+      path === '/v1/admin/video-series' ||
+      /^\/v1\/admin\/video-series\/[^/]+$/.test(path)
     ) {
       if (!atlasContext) {
         return jsonResponse(
